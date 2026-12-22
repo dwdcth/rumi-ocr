@@ -34,11 +34,13 @@ Rust 复刻自 [Umi-OCR](https://github.com/hiroi-sora/Umi-OCR)，兼容 Umi 插
   （[argos-net.com](https://argos-net.com/v1/) 直链自动下载，~70MB/方向，也支持导入
   `.argosmodel` 本地包，HF 镜像兜底）；在线引擎支持 Google / Microsoft（免费）、
   DeepL / DeepLX / OpenAI 兼容服务；下载源镜像可在设置页配置（内置国内默认）
-- **系统托盘 + 全局热键**：默认 `Alt+Q` 区域截图 OCR；双击托盘图标呼出主窗口
+- **系统托盘 + 全局热键**：基于 `cpui-desktop`（Linux 纯 Rust `zbus` SNI 托盘 + XDG `GlobalShortcuts` Portal，X11 / Windows / macOS 均走原生后端）；默认 `Alt+Q` 区域截图完成后自动识别并弹窗
 - **Umi 插件兼容**：[Umi-OCR 插件](https://github.com/hiroi-sora/Umi-OCR_plugins)解压到
   `plugins/` 即用（系统 Python，不内置解释器）
-- **HTTP API**：Umi 兼容子集，`127.0.0.1:1224`；另含翻译扩展端点
-  `POST /api/translate`、`GET /api/translate/models`、`POST /api/translate/models/install`
+- **HTTP API + 离线 Web UI**：浏览器访问 `GET /` 直接打开内置离线 Web 界面
+  （识别 / 批量 / 翻译 / 插件 / 设置 5 标签页）；API 默认监听 `127.0.0.1:1224`，兼容 Umi 子集并扩展翻译端点
+  `/api/translate`、`/api/translate/doc`、`/api/translate/doc_upload`、`/api/translate/models`、
+  `/api/translate/models/install`、`/api/translate/models/remove`、`/api/settings`
 - **多语言界面**：简体中文 / English，词条外置 JSON，易于补充翻译
 - **深浅双主题** + 无边框自定义标题栏（最大化 / 最小化 / 关闭行为可配置）
 - **运行日志**：文件落盘 + 设置页查看 / 复制 / 导出，排障不求人
@@ -51,14 +53,14 @@ Rust 复刻自 [Umi-OCR](https://github.com/hiroi-sora/Umi-OCR)，兼容 Umi 插
 
 ## 📥 下载与构建
 
-依赖：Rust（edition 2024）；Linux 需 `webkit2gtk-4.1`、`poppler`（PDF）、`python3`（插件）。
+依赖：Rust（edition 2024）。**无需 WebKitGTK / GTK3 / `libxdo` / `poppler`**（桌面端采用 CPUI 纯 CPU 渲染，PDF 光栅化采用纯 Rust `hayro` 进程内完成）；Linux 源码编译仅需常规音频/显示开发头（`alsa`、`pipewire`、`gbm`、`egl`、`xcb`、`wayland`、`xkbcommon`、`fontconfig`、`dbus`），`python3` 仅使用 Umi 插件时需要。
 
 ```bash
 git clone <本仓库地址>
 cd rumi
-cargo build --workspace          # 全量构建
-cargo run -p rumi-ui             # GUI
-cargo test -p rumi-ui -p rumi-ocr   # 测试（基线 57+1 / 30+2）
+cargo build --workspace                              # 全量构建
+cargo run -p rumi-ui                                 # GUI
+cargo test -p rumi-core -p rumi-ui -p rumi-ocr -p rumi-server  # 测试
 ```
 
 命令行工具：
@@ -67,31 +69,22 @@ cargo test -p rumi-ui -p rumi-ocr   # 测试（基线 57+1 / 30+2）
 ./target/debug/rumi-capture region out.png    # 截图：full / region / window
 cargo run -p rumi-cli -- ocr --full --copy    # 截图→识别→stdout/剪贴板 一条龙
 cargo run -p rumi-ocr-cli -- file a.png       # 图片 / --pdf doc.pdf / --qr qr.png
-cargo run -p rumi-server                      # HTTP API（前台）
+cargo run -p rumi-server                      # HTTP API + 离线 Web UI（前台）
 cargo run -p rumi-translate -- --install en_zh   # 下载离线语言包（Argos 官方直链）
 cargo run -p rumi-translate -- "The default port is 8080."   # 离线翻译（默认 en→zh）
 cargo run -p rumi-translate -- --engine google --to zh "text" # 在线翻译
 ```
 
-依赖补充：翻译离线引擎首次构建需 CMake（编译 oneDNN/CTranslate2，10-20 分钟）；
-链接 translate 的目标（ui/server）在 Linux 上动态链系统 `libonnxruntime`
-（Arch 系 `pacman -S onnxruntime`，≥1.17），详见 `server/Cargo.toml` 注释与
-`.cargo/config.toml`。
+依赖补充：ONNX Runtime 现已切换为 **`ort` `load-dynamic` 运行时动态加载**（无需编译期 `pkg-config`，也不会把 ~100 MB 静态库重复编进每个二进制），按 `ORT_DYLIB_PATH` → `<exe_dir>/lib/` → `~/.cache/rumi-ort/` → `/opt/onnxruntime/lib/` → 系统库顺序自动探测。翻译离线引擎首次源码构建需 CMake（编译 oneDNN/CTranslate2，10-20 分钟）；若使用 `deps` release 预编译包，可设置 `CT2RS_PREBUILT_DIR` 并传 `--no-default-features --features rumi-translate/ct2-prebuilt,rumi-ui/ct2-prebuilt,rumi-server/ct2-prebuilt` 跳过 C++ 源码编译。
 
-### 预编译包（CI 自动构建）
+### 预编译包（6 平台）
 
-[Releases](https://github.com/dwdcth/rumi-ocr/releases) 打 `v*` 标签即自动产出
-6 个平台包：Linux x64 / arm64、Windows x64、macOS x64 / arm64、龙芯 loongarch64（新世界）。
+[Releases](https://github.com/dwdcth/rumi-ocr/releases) 提供 6 个平台包：Linux x64 / arm64、Windows x64、macOS x64 / arm64、龙芯 loongarch64（新世界）；GitHub Actions `release.yml` 已改为手动 `workflow_dispatch` 触发，本地也可通过 `scripts/cross-release-local.sh` 在单一 Linux 宿主完成全 6 架构交叉编译。
 解压后：
 
-- **Windows**：`onnxruntime.dll` 已随包（与 exe 同目录），直接运行 `rumi-ui.exe`
-- **Linux**（x64 / arm64 / loongarch64）：需系统 `webkit2gtk-4.1`（Debian/Ubuntu
-  `apt install libwebkit2gtk-4.1-0`、Arch `pacman -S webkit2gtk-4.1`）；`lib/` 已随包携带
-  `libonnxruntime.so` 与 `libxdo.so.*`，二进制内嵌 `DT_RPATH=$ORIGIN/lib`，直接运行
-  `./rumi-ui` 或通过 `run-rumi-ui.sh` 均可优先加载包内库
-- **macOS**（x64 / arm64）：包内已带 `libonnxruntime.dylib` 与 `libomp.dylib` 并写入
-  `@executable_path/lib` RPATH，免装 Homebrew 依赖，直接运行 `./rumi-ui` 或 `run-rumi-ui.sh` 均可；
-  下载的包首次运行若被 Gatekeeper 拦：`xattr -d com.apple.quarantine rumi-ui`
+- **Windows**：`onnxruntime.dll` 已随包（与 exe 同目录），静态 `/MT` CRT（免装 VC++ Redistributable），直接运行 `rumi-ui.exe` 或 `rumi-server.exe`
+- **Linux**（x64 / arm64 / loongarch64）：**零 WebKitGTK / GTK3 / `libxdo` / `poppler` 运行时依赖**；`lib/` 已随包携带 `libonnxruntime.so`（+ `.so.1` 软链），二进制内嵌 `DT_RPATH=$ORIGIN/lib`，直接运行 `./rumi-ui`、`./rumi-server` 或通过 `run-*.sh` 均可优先加载包内库
+- **macOS**（x64 / arm64）：`lib/` 已随包携带 `libonnxruntime.1.22.1.dylib`（+ `libonnxruntime.dylib` 软链）与 `libomp.dylib`，并写入 `@executable_path/lib` RPATH，免装 Homebrew 依赖；下载的包首次运行若被 Gatekeeper 拦：`xattr -dr com.apple.quarantine .`
 
 ## 📖 使用
 
@@ -120,20 +113,27 @@ Shared 通路**（RGBA + mmmojo attach 缓冲区，微信自身截图同款，�
 ## 🌐 HTTP API
 
 ```
-GET  /            # 状态
-POST /api/ocr     # {"base64":"..."} 或 {"path":"..."} → {"code":100,"data":[{text,box,score}]}
-                  # 引擎由 config.toml 的 engine 决定（"native" | "plugin:<名>"），改配置热生效
+GET  /                              # 浏览器（Accept: text/html）返回离线 Web UI；其他请求返回 JSON 状态
+GET  /api                           # 服务状态
+POST /api/ocr                       # {"base64":"..."} 或 {"path":"..."} → {"code":100,"data":[{text,box,score}]}
+                                    # 引擎由 config.toml 的 engine 决定（"native" | "plugin:<名>"），改配置热生效
+POST /api/translate                 # 文本翻译
+POST /api/translate/doc             # 按路径文档翻译
+POST /api/translate/doc_upload      # 上传文档翻译
+GET  /api/translate/models          # 列出离线语言包
+POST /api/translate/models/install  # 安装离线语言包
+POST /api/translate/models/remove   # 删除离线语言包
+GET  /api/settings                  # 读取非敏感配置
+POST /api/settings                  # 更新配置（含翻译与引擎设置）
 ```
 
 ## ⚠️ 已知限制
 
-- **Linux 托盘双击不可用**：上游 tray-icon 的 GTK 后端无图标点击事件（源码级确认）。
-  Linux 上单击/右键出菜单，菜单首项"打开主窗口"；**双击唤出主窗口在 Windows/macOS 正常**
-- **Wayland 全局热键**：global-hotkey 在 Linux 是 X11 grab，纯 Wayland 焦点下不触发——
-  托盘菜单是等价入口；彻底方案待接 org.kde.kglobalaccel
+- **Wayland 全局热键**：通过 XDG `GlobalShortcuts` Portal 注册，需确保 `~/.local/share/applications/rumi-ocr.desktop`
+  与 `APP_ID = "rumi-ocr"` 一致并在桌面弹窗中授权；托盘菜单始终提供等价入口
 - **portal 区域截图**：KDE 后端未实现规范 v3 的 target=Area，故区域截图走 Spectacle；
   GNOME 后端实现后 portal 路径自动可用
-- 桌面通知暂仅 Linux（Windows/macOS 待接系统通知）
+- **Windows / macOS**：`xcap` 截图与原生桌面集成（热键/托盘/通知）仍待真机全面验收
 - 插件若用 `sys.__stdout__` 直写会污染协议（Umi 同样不防御）
 
 ## 🛠 开发
