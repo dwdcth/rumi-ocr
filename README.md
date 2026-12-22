@@ -148,7 +148,7 @@ POST /api/ocr     # {"base64":"..."} 或 {"path":"..."} → {"code":100,"data":[
 本仓库代码以 [木兰宽松许可证，第2版（Mulan PSL v2）](LICENSE) 授权。
 
 致谢与依赖：本项目设计参考 [Umi-OCR](https://github.com/hiroi-sora/Umi-OCR)（MIT），
-识别引擎 [oar-ocr](https://github.com/GreatV/oar-ocr)、UI 框架 [Dioxus](https://dioxuslabs.com/)
+识别引擎 [oar-ocr](https://github.com/GreatV/oar-ocr)、UI 框架 [CPUI](https://github.com/DEEIX-AI/cpui)
 等依赖依其自身许可证授权；`plugins/demo_AbaOCR` 为 Umi-OCR 官方 demo 插件原样收录，
 版权归原项目。OCR 模型文件由 oar-ocr 运行时自动下载，模型许可见其项目页。
 
@@ -156,4 +156,4 @@ POST /api/ocr     # {"base64":"..."} 或 {"path":"..."} → {"code":100,"data":[
 
 - [Umi-OCR](https://github.com/hiroi-sora/Umi-OCR) —— 产品设计与插件协议的蓝本
 - [oar-ocr](https://github.com/GreatV/oar-ocr) —— 纯 Rust 的 PP-OCR 推理
-- [Dioxus](https://dioxuslabs.com/) —— Rust 全栈 UI 框架
+- [CPUI](https://github.com/DEEIX-AI/cpui) —— 纯 CPU 渲染的 Rust 跨平台原生 UI 框架
