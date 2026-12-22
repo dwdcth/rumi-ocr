@@ -276,6 +276,8 @@ struct RumiApp {
     notify_tried: bool,
     startup_dispatched: bool,
     should_quit: bool,
+    hidden_to_tray: bool,
+    esc_consumed: bool,
     reopen_main: bool,
     reopen_main_token: Option<String>,
     picker_capturing: bool,
@@ -359,6 +361,8 @@ impl RumiApp {
             notify_tried: false,
             startup_dispatched: false,
             should_quit: false,
+            hidden_to_tray: false,
+            esc_consumed: false,
             reopen_main: false,
             reopen_main_token: None,
             picker_capturing: false,
@@ -949,10 +953,17 @@ impl RumiApp {
     }
 
     fn draw_main_tab(&mut self, ui: &mut Ui<'_>) {
-        // Ctrl+V 粘贴识别 / ESC 取消拖选
-        if ui.key_pressed(Key::Escape) && self.drag_start.is_some() {
-            self.drag_start = None;
-            self.bump_preview();
+        // Ctrl+V 粘贴识别 / ESC 取消拖选或退出忽略区域编辑
+        if ui.key_pressed(Key::Escape) {
+            if self.drag_start.is_some() {
+                self.drag_start = None;
+                self.esc_consumed = true;
+                self.bump_preview();
+            } else if !self.win_picker.open && self.edit_regions {
+                self.edit_regions = false;
+                self.esc_consumed = true;
+                self.bump_preview();
+            }
         }
         if !self.busy && ui.shortcut_pressed(Shortcut::command('v')) {
             self.start_paste_ocr();
@@ -2141,6 +2152,8 @@ impl App for RumiApp {
         let outer_border = ui.theme().border_strong;
         let canvas_bg = ui.theme().background;
         let div_border = ui.theme().border;
+        self.esc_consumed = false;
+        let win_picker_was_open = self.win_picker.open;
         if self.frameless && !maximized {
             ui.column()
                 .fill()
@@ -2155,6 +2168,19 @@ impl App for RumiApp {
             ui.column().fill().bg(canvas_bg).children(|ui| {
                 self.draw_app_shell(ui, div_border);
             });
+        }
+
+        if resolve_main_escape(
+            ui.key_pressed(Key::Escape),
+            self.esc_consumed,
+            win_picker_was_open,
+            self.tray.is_some(),
+            self.picker_window_open,
+        ) {
+            save_window_state(self.last_normal_size);
+            self.hidden_to_tray = true;
+            logger::info("window", "[window] Esc → 隐藏到托盘".into());
+            ui.close_window();
         }
     }
 
@@ -2244,6 +2270,7 @@ impl App for RumiApp {
             return true;
         }
         if window == Window::MAIN {
+            self.hidden_to_tray = false;
             save_window_state(self.last_normal_size);
             if !settings::get().close_to_tray {
                 logger::info("window", "[window] 关闭请求 → 退出程序".into());
@@ -2382,6 +2409,7 @@ impl App for RumiApp {
             app.waker().wake();
         } else if self.reopen_main && !self.should_quit {
             self.reopen_main = false;
+            self.hidden_to_tray = false;
             let token = self.reopen_main_token.take();
             app.open_window(Window::MAIN, self.main_window_options());
             app.focus_window_with_token(Window::MAIN, token.as_deref());
@@ -2395,12 +2423,24 @@ impl App for RumiApp {
             && !self.picker_capturing
             && !self.reopen_main
             && !self.reopen_main_after_close
+            && !(self.hidden_to_tray && self.tray.is_some())
             && (!settings::get().close_to_tray || self.tray.is_none())
         {
             plugins_ui::drop_worker();
             app.quit();
         }
     }
+}
+
+/// 判断主窗口未消费的 Esc 是否应触发隐藏到托盘。
+fn resolve_main_escape(
+    esc_pressed: bool,
+    esc_consumed: bool,
+    win_picker_was_open: bool,
+    has_tray: bool,
+    picker_open: bool,
+) -> bool {
+    esc_pressed && !esc_consumed && !win_picker_was_open && has_tray && !picker_open
 }
 
 fn main() -> Result<(), cpui::Error> {
@@ -2472,6 +2512,16 @@ mod tests {
         assert_eq!(st.ignore_rules, vec!["^水印$".to_string()]);
         assert!(st.notify && !st.sound && st.frameless);
         assert_eq!(st.picker_mode, "builtin");
+    }
+
+    #[test]
+    fn esc_hide_to_tray_decision() {
+        assert!(resolve_main_escape(true, false, false, true, false));
+        assert!(!resolve_main_escape(true, false, false, false, false));
+        assert!(!resolve_main_escape(true, true, false, true, false));
+        assert!(!resolve_main_escape(true, false, true, true, false));
+        assert!(!resolve_main_escape(true, false, false, true, true));
+        assert!(!resolve_main_escape(false, false, false, true, false));
     }
 
     #[test]
