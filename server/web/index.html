@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Rumi OCR — Web</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <div id="drag-overlay" class="drag-overlay" hidden aria-hidden="true">
+    <div class="drag-overlay-card">
+      <div class="drag-overlay-title" data-i18n="dropOverlayTitle">释放以上传图片或 PDF</div>
+      <div class="drag-overlay-sub" data-i18n="dropOverlaySub">支持多图 / PDF 拖拽上传与 Ctrl+V 粘贴截图</div>
+    </div>
+  </div>
+
+  <header class="navbar">
+    <div class="navbar-inner">
+      <div class="brand">
+        <img src="/favicon.svg" alt="Rumi OCR" class="brand-logo" width="28" height="28">
+        <span class="brand-name">Rumi OCR</span>
+        <span class="brand-tag">Web</span>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="Main sections">
+        <button type="button" class="nav-tab active" data-tab="ocr" role="tab" aria-selected="true" data-i18n="tabOcr">识别 / 批量</button>
+        <button type="button" class="nav-tab" data-tab="translate" role="tab" aria-selected="false" data-i18n="tabTranslate">翻译</button>
+        <button type="button" class="nav-tab" data-tab="qr" role="tab" aria-selected="false" data-i18n="tabQr">二维码</button>
+        <button type="button" class="nav-tab" data-tab="plugins" role="tab" aria-selected="false" data-i18n="tabPlugins">插件</button>
+        <button type="button" class="nav-tab" data-tab="settings" role="tab" aria-selected="false" data-i18n="tabSettings">设置与日志</button>
+      </nav>
+
+      <div class="navbar-controls">
+        <button type="button" id="status-btn" class="status-pill" data-i18n-title="statusRefreshTitle" title="点击刷新服务状态">
+          <span id="status-dot" class="status-dot" aria-hidden="true"></span>
+          <span id="status-text" class="status-text">…</span>
+          <span id="status-lock" class="status-lock" hidden aria-label="Token Auth">🔒</span>
+        </button>
+
+        <button type="button" id="token-btn" class="btn btn-ghost btn-sm" data-i18n-title="tokenBtnTitle" title="打开设置与 Token">
+          <span aria-hidden="true">🔑</span>
+          <span id="token-dot" class="mini-dot" hidden aria-hidden="true"></span>
+        </button>
+
+        <button type="button" id="lang-btn" class="btn btn-ghost btn-sm" data-i18n-title="langToggleTitle" title="Switch language">EN</button>
+
+        <button type="button" id="theme-btn" class="btn btn-ghost btn-sm" data-i18n-title="themeToggleTitle" title="切换主题">
+          <span id="theme-icon" aria-hidden="true">◐</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div id="auth-alert-bar" class="global-alert" hidden role="alert">
+    <span data-i18n="authBannerMsg">服务端开启了 Token 鉴权，请前往“设置与日志”填写 Bearer Token。</span>
+    <button type="button" id="auth-goto-btn" class="btn btn-danger btn-sm" data-i18n="authGotoBtn">去填写</button>
+  </div>
+
+  <!-- Tab 1: 识别 / 批量 -->
+  <main id="tab-ocr" class="tab-panel workspace" role="tabpanel">
+    <section class="panel panel-input" aria-label="Input and preview">
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload images or PDF">
+        <input id="file-input" type="file" accept="image/*,.pdf,application/pdf" multiple hidden>
+        <div class="dropzone-title" data-i18n="dropTitle">拖入图片或 PDF、点击选择，或按 Ctrl+V 粘贴截图</div>
+        <div class="dropzone-sub" data-i18n="dropSub">支持 PNG / JPG / WebP / PDF，批量顺序识别（单文件 ≤ 48 MiB）</div>
+        <div class="dropzone-actions">
+          <button type="button" id="pick-btn" class="btn btn-primary btn-sm" data-i18n="pickBtn">选择文件</button>
+          <button type="button" id="run-current-btn" class="btn btn-secondary btn-sm" disabled data-i18n="runCurrentBtn">识别当前</button>
+          <button type="button" id="run-all-btn" class="btn btn-secondary btn-sm" disabled data-i18n="runAllBtn">识别全部</button>
+          <button type="button" id="stop-btn" class="btn btn-danger btn-sm" hidden data-i18n="stopBtn">停止</button>
+          <button type="button" id="clear-btn" class="btn btn-ghost btn-sm" disabled data-i18n="clearBtn">清空</button>
+        </div>
+      </div>
+
+      <div class="card options-strip">
+        <div class="segmented segmented-sm" role="group" aria-label="Layout">
+          <button type="button" class="seg-btn active" data-layout="by_line" data-i18n="layoutByLine">按行</button>
+          <button type="button" class="seg-btn" data-layout="merge_para" data-i18n="layoutMergePara">合并段落</button>
+          <button type="button" class="seg-btn" data-layout="natural_para" data-i18n="layoutNaturalPara">自然分段</button>
+        </div>
+        <label class="toggle-label">
+          <input id="formula-toggle" type="checkbox">
+          <span data-i18n="formulaToggle">公式 LaTeX</span>
+        </label>
+        <label class="toggle-label">
+          <input id="with-qr-toggle" type="checkbox">
+          <span data-i18n="withQrToggle">附带扫码</span>
+        </label>
+        <button type="button" id="quick-ignore-btn" class="btn btn-ghost btn-sm" data-i18n="ignoreRulesBtn">忽略规则</button>
+      </div>
+
+      <div id="quick-ignore-drawer" class="card quick-drawer" hidden>
+        <label for="ignore-input" class="option-label" data-i18n="ignoreLabel">忽略规则（每行一条正则，整行匹配即剔除）</label>
+        <textarea id="ignore-input" class="textarea" rows="3" placeholder="^页码\s*\d+$&#10;^机密水印$"></textarea>
+        <div id="bad-regex-box" class="inline-alert inline-alert-warning" hidden></div>
+      </div>
+
+      <div id="preview-card" class="card preview-card" hidden>
+        <div id="preview-tools" class="preview-tools">
+          <div class="segmented segmented-sm" role="group" aria-label="Preview tool">
+            <button type="button" class="seg-btn active" data-tool="locate" data-i18n="toolLocate">定位</button>
+            <button type="button" class="seg-btn" data-tool="crop" data-i18n="toolCrop">划选裁剪</button>
+            <button type="button" class="seg-btn" data-tool="ignore" data-i18n="toolIgnore">忽略区域</button>
+          </div>
+          <label class="toggle-label" id="show-boxes-wrap">
+            <input id="show-boxes-toggle" type="checkbox" checked>
+            <span data-i18n="showBoxes">显示识别框</span>
+          </label>
+          <span id="ignore-count-chip" class="badge badge-danger" hidden>红框 0/16</span>
+          <button type="button" id="clear-regions-btn" class="btn btn-ghost btn-sm" hidden data-i18n="clearRegionsBtn">清空红框</button>
+        </div>
+
+        <div id="crop-action-bar" class="crop-action-bar" hidden>
+          <span id="crop-info" class="crop-info">0×0</span>
+          <button type="button" id="crop-copy-btn" class="btn btn-primary btn-sm" data-i18n="cropCopyBtn">复制裁剪图</button>
+          <button type="button" id="crop-dl-btn" class="btn btn-secondary btn-sm" data-i18n="cropDlBtn">下载 PNG</button>
+          <button type="button" id="crop-ocr-btn" class="btn btn-secondary btn-sm" data-i18n="cropOcrBtn">仅识别此区域</button>
+          <button type="button" id="crop-cancel-btn" class="btn btn-ghost btn-sm" data-i18n="cancelBtn">取消</button>
+        </div>
+
+        <div id="preview-stage" class="preview-stage">
+          <div id="stage-inner" class="stage-inner">
+            <img id="preview-img" alt="" draggable="false">
+            <svg id="box-overlay" class="box-overlay" preserveAspectRatio="none" aria-label="OCR overlays"></svg>
+          </div>
+        </div>
+
+        <div id="pdf-preview" class="pdf-preview" hidden>
+          <div class="pdf-icon" aria-hidden="true">PDF</div>
+          <div class="pdf-meta">
+            <div id="pdf-name" class="pdf-name">document.pdf</div>
+            <div id="pdf-sub" class="pdf-sub">—</div>
+            <div id="pdf-pages-badges" class="pdf-pages-badges"></div>
+          </div>
+        </div>
+
+        <div class="preview-meta">
+          <div class="meta-items">
+            <span id="meta-name" class="meta-name">—</span>
+            <span id="meta-dim" class="meta-chip">—</span>
+            <span id="meta-size" class="meta-chip">—</span>
+          </div>
+          <span id="tool-hint" class="tool-hint"></span>
+        </div>
+      </div>
+
+      <div id="queue-card" class="card queue-card" hidden>
+        <div class="queue-header">
+          <span class="queue-title">
+            <span data-i18n="queueTitle">任务队列</span>
+            <span id="queue-count" class="badge badge-neutral">0</span>
+          </span>
+          <span id="queue-summary" class="queue-summary"></span>
+        </div>
+        <div class="progress-track" aria-hidden="true">
+          <div id="batch-progress" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <ul id="queue-list" class="queue-list" role="listbox"></ul>
+      </div>
+    </section>
+
+    <section class="panel panel-result" aria-label="Recognition results">
+      <div class="card result-card">
+        <div class="result-toolbar">
+          <div id="summary-bar" class="summary-bar">
+            <span id="stat-lines" class="badge badge-neutral">0 行</span>
+            <span id="stat-ignored" class="badge badge-warning" hidden>已忽略 0</span>
+            <span id="stat-time" class="badge badge-ghost" hidden>0 ms</span>
+            <button type="button" id="stat-bad-regex" class="badge badge-danger badge-btn" hidden>坏正则 0</button>
+          </div>
+
+          <div class="toolbar-actions">
+            <div class="segmented segmented-sm" role="group" aria-label="View mode">
+              <button type="button" class="seg-btn active" data-view="lines" data-i18n="viewLines">逐行</button>
+              <button type="button" class="seg-btn" data-view="plain" data-i18n="viewPlain">纯文本</button>
+            </div>
+            <button type="button" id="send-translate-btn" class="btn btn-secondary btn-sm" disabled data-i18n="sendTranslateBtn">发送到翻译</button>
+            <button type="button" id="copy-all-btn" class="btn btn-primary btn-sm" disabled data-i18n="copyAllBtn">复制全部</button>
+            <button type="button" id="export-txt-btn" class="btn btn-secondary btn-sm" disabled data-i18n="exportTxtBtn">导出 TXT</button>
+            <button type="button" id="export-md-btn" class="btn btn-secondary btn-sm" disabled data-i18n="exportMdBtn">导出 MD</button>
+            <button type="button" id="export-dual-pdf-btn" class="btn btn-secondary btn-sm" disabled data-i18n="exportDualPdfBtn">双层 PDF</button>
+            <button type="button" id="export-all-txt-btn" class="btn btn-ghost btn-sm" hidden data-i18n="exportAllTxtBtn">全部 TXT</button>
+            <button type="button" id="export-all-md-btn" class="btn btn-ghost btn-sm" hidden data-i18n="exportAllMdBtn">全部 MD</button>
+          </div>
+        </div>
+
+        <div id="qr-banner" class="qr-banner" hidden>
+          <div class="qr-banner-title" data-i18n="qrDetectedTitle">检测到二维码：</div>
+          <div id="qr-banner-list" class="qr-banner-list"></div>
+        </div>
+
+        <div id="error-banner" class="inline-alert inline-alert-danger" hidden role="alert"></div>
+
+        <div id="result-body" class="result-body">
+          <div id="result-empty" class="empty-state">
+            <div class="empty-icon" aria-hidden="true">识</div>
+            <div class="empty-title" data-i18n="emptyTitle">等待图片或 PDF 输入</div>
+            <div class="empty-sub" data-i18n="emptySub">粘贴截图（Ctrl+V）、拖放或选择文件后自动开始离线识别</div>
+          </div>
+
+          <div id="result-loading" class="loading-state" hidden>
+            <div class="spinner" aria-hidden="true"></div>
+            <div data-i18n="loadingText">正在识别中…</div>
+          </div>
+
+          <div id="lines-view" class="lines-list" hidden></div>
+
+          <div id="plain-wrap" class="plain-wrap" hidden>
+            <div id="plain-edited-note" class="plain-edited-note" hidden>
+              <span data-i18n="plainEditedNote">纯文本视图已手动修改，复制与导出将采用此内容。</span>
+              <button type="button" id="plain-reset-btn" class="link-btn" data-i18n="plainResetBtn">恢复自识别行</button>
+            </div>
+            <textarea id="plain-view" class="textarea plain-textarea" spellcheck="false"></textarea>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Tab 1.5: 翻译 -->
+  <main id="tab-translate" class="tab-panel stack-wrap" role="tabpanel" hidden>
+    <section class="card section-card">
+      <div class="section-header wrap-row">
+        <h2 class="section-title" data-i18n="trTitle">翻译</h2>
+        <div class="inline-group wrap-row">
+          <label class="inline-group">
+            <span class="option-label" data-i18n="trFromLabel">源语言</span>
+            <select id="tr-from" class="input input-sm">
+              <option value="en">English (en)</option>
+              <option value="zh">中文 (zh)</option>
+              <option value="ja">日本語 (ja)</option>
+              <option value="ko">한국어 (ko)</option>
+              <option value="fr">Français (fr)</option>
+              <option value="de">Deutsch (de)</option>
+              <option value="es">Español (es)</option>
+              <option value="ru">Русский (ru)</option>
+              <option value="pt">Português (pt)</option>
+              <option value="it">Italiano (it)</option>
+              <option value="vi">Tiếng Việt (vi)</option>
+              <option value="ar">العربية (ar)</option>
+              <option value="th">ไทย (th)</option>
+              <option value="zht">繁體中文 (zht)</option>
+            </select>
+          </label>
+          <button type="button" id="tr-swap-btn" class="btn btn-ghost btn-sm" title="Swap">⇄</button>
+          <label class="inline-group">
+            <span class="option-label" data-i18n="trToLabel">目标语言</span>
+            <select id="tr-to" class="input input-sm">
+              <option value="zh">中文 (zh)</option>
+              <option value="en">English (en)</option>
+              <option value="ja">日本語 (ja)</option>
+              <option value="ko">한국어 (ko)</option>
+              <option value="fr">Français (fr)</option>
+              <option value="de">Deutsch (de)</option>
+              <option value="es">Español (es)</option>
+              <option value="ru">Русский (ru)</option>
+              <option value="pt">Português (pt)</option>
+              <option value="it">Italiano (it)</option>
+              <option value="vi">Tiếng Việt (vi)</option>
+              <option value="ar">العربية (ar)</option>
+              <option value="th">ไทย (th)</option>
+              <option value="zht">繁體中文 (zht)</option>
+            </select>
+          </label>
+          <label class="inline-group">
+            <span class="option-label" data-i18n="trEngineLabel">引擎</span>
+            <select id="tr-engine" class="input input-sm">
+              <option value="offline">Offline</option>
+              <option value="google">Google</option>
+              <option value="microsoft">Microsoft</option>
+              <option value="deepl">DeepL</option>
+              <option value="deeplx">DeepLX</option>
+              <option value="openai">OpenAI</option>
+            </select>
+          </label>
+          <label class="toggle-label">
+            <input id="tr-polish" type="checkbox" checked>
+            <span data-i18n="trPolishLabel">中文润色</span>
+          </label>
+          <button type="button" id="tr-run-btn" class="btn btn-primary btn-sm" data-i18n="trRunBtn">翻译</button>
+        </div>
+      </div>
+
+      <div class="single-grid no-pad">
+        <div class="option-group">
+          <label for="tr-source" class="option-label" data-i18n="trSourceLabel">原文</label>
+          <textarea id="tr-source" class="textarea" rows="8" data-i18n-placeholder="trSourcePh" placeholder="输入或粘贴要翻译的文本…"></textarea>
+        </div>
+        <div class="option-group">
+          <div class="inline-group wrap-row" style="justify-content: space-between;">
+            <label for="tr-result" class="option-label" data-i18n="trResultLabel">译文</label>
+            <div class="inline-group">
+              <span id="tr-elapsed" class="badge badge-ghost" hidden>0 ms</span>
+              <button type="button" id="tr-copy-btn" class="btn btn-secondary btn-sm" disabled data-i18n="copyBtn">复制</button>
+            </div>
+          </div>
+          <textarea id="tr-result" class="textarea" rows="8" readonly data-i18n-placeholder="trResultPh" placeholder="译文将显示在这里"></textarea>
+        </div>
+      </div>
+      <div id="tr-error" class="inline-alert inline-alert-danger" hidden></div>
+    </section>
+
+    <div class="single-grid no-pad">
+      <section class="card section-card">
+        <div class="section-header wrap-row">
+          <h3 class="section-title" data-i18n="trDocTitle">文档翻译</h3>
+          <select id="tr-doc-strategy" class="input input-sm" style="width: auto;">
+            <option value="inline" data-i18n="trLayoutInline">段落对照</option>
+            <option value="page" data-i18n="trLayoutPage">页面交替</option>
+            <option value="only" data-i18n="trLayoutOnly">仅译文</option>
+          </select>
+        </div>
+        <div id="tr-doc-status" class="option-hint" data-i18n="trDocHint">上传 PDF / DOCX / EPUB / TXT / MD / HTML 等文档，服务端输出双语 Markdown 并自动下载。</div>
+        <div class="inline-group wrap-row">
+          <input id="tr-doc-input" type="file" accept=".pdf,.docx,.epub,.txt,.md,.html,.csv,.rtf,.srt" hidden>
+          <button type="button" id="tr-doc-pick-btn" class="btn btn-primary btn-sm" data-i18n="trDocBtn">选择文档并翻译</button>
+        </div>
+        <div id="tr-doc-error" class="inline-alert inline-alert-danger" hidden></div>
+      </section>
+
+      <section class="card section-card">
+        <div class="section-header wrap-row">
+          <h3 class="section-title" data-i18n="trModelsTitle">离线语言包</h3>
+          <button type="button" id="tr-models-refresh-btn" class="btn btn-ghost btn-sm" data-i18n="refreshBtn">刷新</button>
+        </div>
+        <div id="tr-models-error" class="inline-alert inline-alert-danger" hidden></div>
+        <div id="tr-models-list" class="models-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Tab 2: 二维码 -->
+  <main id="tab-qr" class="tab-panel single-grid" role="tabpanel" hidden>
+    <section class="card section-card">
+      <div class="section-header">
+        <h2 class="section-title" data-i18n="qrScanTitle">扫码识别</h2>
+        <button type="button" id="qr-scan-pick-btn" class="btn btn-primary btn-sm" data-i18n="qrPickBtn">选择图片扫码</button>
+        <input id="qr-file-input" type="file" accept="image/*" hidden>
+      </div>
+      <div id="qr-dropzone" class="dropzone dropzone-compact" tabindex="0" role="button">
+        <div class="dropzone-title" data-i18n="qrDropHint">拖入二维码图片、点击选择，或在本页按 Ctrl+V 粘贴</div>
+      </div>
+      <div id="qr-scan-preview-wrap" class="qr-scan-preview-wrap" hidden>
+        <img id="qr-scan-img" alt="QR preview" class="qr-scan-img">
+      </div>
+      <div id="qr-scan-error" class="inline-alert inline-alert-danger" hidden></div>
+      <div id="qr-scan-results" class="qr-results"></div>
+    </section>
+
+    <section class="card section-card">
+      <div class="section-header">
+        <h2 class="section-title" data-i18n="qrMakeTitle">生成二维码</h2>
+        <button type="button" id="qr-make-btn" class="btn btn-primary btn-sm" data-i18n="qrMakeBtn">生成</button>
+      </div>
+      <div class="option-group">
+        <label for="qr-text-input" class="option-label" data-i18n="qrTextLabel">文本或 URL</label>
+        <textarea id="qr-text-input" class="textarea" rows="4" data-i18n-placeholder="qrTextPlaceholder" placeholder="输入要编码的文本或网址…"></textarea>
+      </div>
+      <div class="slider-row">
+        <label for="qr-scale-input" class="option-label" data-i18n="qrScaleLabel">模块大小</label>
+        <input id="qr-scale-input" type="range" min="1" max="20" value="8">
+        <span id="qr-scale-val" class="badge badge-neutral">8 px</span>
+      </div>
+      <div id="qr-make-error" class="inline-alert inline-alert-danger" hidden></div>
+      <div id="qr-make-preview" class="qr-make-preview" hidden>
+        <img id="qr-make-img" alt="Generated QR" class="qr-make-img">
+        <button type="button" id="qr-dl-btn" class="btn btn-secondary btn-sm" data-i18n="qrDownloadBtn">下载 PNG</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Tab 3: 插件 -->
+  <main id="tab-plugins" class="tab-panel stack-wrap" role="tabpanel" hidden>
+    <section class="card section-card">
+      <div class="section-header wrap-row">
+        <div class="inline-group">
+          <h2 class="section-title" data-i18n="pluginsTitle">插件 / 引擎切换</h2>
+          <span id="plugins-engine-badge" class="badge badge-accent">native</span>
+          <span id="plugins-pid-badge" class="badge badge-ghost" hidden>PID -</span>
+        </div>
+        <div class="inline-group">
+          <button type="button" id="plugins-refresh-btn" class="btn btn-ghost btn-sm" data-i18n="refreshBtn">刷新</button>
+          <button type="button" id="plugins-native-btn" class="btn btn-secondary btn-sm" data-i18n="switchNativeBtn">切回原生引擎</button>
+        </div>
+      </div>
+      <div id="plugins-status" class="option-hint"></div>
+      <div id="plugins-error" class="inline-alert inline-alert-danger" hidden></div>
+      <div id="plugins-list" class="chip-list"></div>
+    </section>
+
+    <section id="plugin-detail-card" class="card section-card" hidden>
+      <div class="section-header wrap-row">
+        <h3 id="plugin-detail-title" class="section-title">Plugin</h3>
+        <span id="plugin-detail-group" class="badge badge-neutral">ocr</span>
+      </div>
+      <h4 class="sub-heading" data-i18n="pluginGlobalTitle">全局选项（global_options）</h4>
+      <div id="plugin-global-fields" class="schema-fields"></div>
+      <h4 class="sub-heading" data-i18n="pluginLocalTitle">会话选项（local_options）</h4>
+      <div id="plugin-local-fields" class="schema-fields"></div>
+      <div class="inline-group">
+        <button type="button" id="plugin-save-btn" class="btn btn-secondary btn-sm" data-i18n="pluginSaveBtn">保存配置</button>
+        <button type="button" id="plugin-activate-btn" class="btn btn-primary btn-sm" data-i18n="pluginActivateBtn">保存并切换为此引擎</button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Tab 4: 设置与日志 -->
+  <main id="tab-settings" class="tab-panel stack-wrap" role="tabpanel" hidden>
+    <div class="single-grid no-pad">
+      <section class="card section-card">
+        <div class="section-header wrap-row">
+          <h2 class="section-title" data-i18n="srvSettingsTitle">服务端配置（config.toml 同步）</h2>
+          <div class="inline-group">
+            <button type="button" id="srv-reload-btn" class="btn btn-ghost btn-sm" data-i18n="reloadBtn">重新加载</button>
+            <button type="button" id="srv-save-btn" class="btn btn-primary btn-sm" data-i18n="saveToServerBtn">保存到服务端</button>
+          </div>
+        </div>
+        <div id="srv-settings-error" class="inline-alert inline-alert-danger" hidden></div>
+        <div id="srv-bad-regex" class="inline-alert inline-alert-warning" hidden></div>
+        <div class="form-grid">
+          <label class="option-group">
+            <span class="option-label" data-i18n="srvLayoutLabel">默认排版策略</span>
+            <select id="srv-layout" class="input">
+              <option value="by_line" data-i18n="layoutByLine">按行</option>
+              <option value="merge_para" data-i18n="layoutMergePara">合并段落</option>
+              <option value="natural_para" data-i18n="layoutNaturalPara">自然分段</option>
+            </select>
+          </label>
+          <label class="option-group">
+            <span class="option-label" data-i18n="srvLangLabel">默认语言（插件 / 界面）</span>
+            <select id="srv-lang" class="input">
+              <option value="zh_CN">简体中文 (zh_CN)</option>
+              <option value="en_US">English (en_US)</option>
+            </select>
+          </label>
+          <label class="option-group">
+            <span class="option-label" data-i18n="srvThemeLabel">服务端默认主题</span>
+            <select id="srv-theme" class="input">
+              <option value="light" data-i18n="themeLightShort">浅色</option>
+              <option value="dark" data-i18n="themeDarkShort">深色</option>
+            </select>
+          </label>
+          <label class="toggle-label checkbox-card">
+            <input id="srv-formula" type="checkbox">
+            <span data-i18n="srvFormulaLabel">默认开启公式识别模式（LaTeX）</span>
+          </label>
+        </div>
+        <div class="option-group">
+          <label for="srv-ignore-rules" class="option-label" data-i18n="srvIgnoreRulesLabel">默认忽略规则（每行一条正则）</label>
+          <textarea id="srv-ignore-rules" class="textarea" rows="3"></textarea>
+        </div>
+        <div class="inline-group wrap-row">
+          <span id="srv-regions-info" class="option-hint"></span>
+          <button type="button" id="srv-sync-regions-btn" class="btn btn-secondary btn-sm" data-i18n="syncRegionsBtn">将本地红框同步到服务端</button>
+          <button type="button" id="srv-clear-regions-btn" class="btn btn-ghost btn-sm" data-i18n="clearSrvRegionsBtn">清空服务端红框</button>
+        </div>
+        <h3 class="sub-heading" data-i18n="srvTrTitle">翻译服务配置</h3>
+        <div class="form-grid">
+          <label class="option-group">
+            <span class="option-label" data-i18n="trEngineLabel">默认翻译引擎</span>
+            <select id="srv-tr-engine" class="input">
+              <option value="offline">offline</option>
+              <option value="google">google</option>
+              <option value="microsoft">microsoft</option>
+              <option value="deepl">deepl</option>
+              <option value="deeplx">deeplx</option>
+              <option value="openai">openai</option>
+            </select>
+          </label>
+          <label class="option-group">
+            <span class="option-label" data-i18n="srvTrDeeplxLabel">DeepLX URL</span>
+            <input id="srv-tr-deeplx" type="text" class="input" placeholder="http://127.0.0.1:1188/translate">
+          </label>
+          <label class="option-group">
+            <span class="option-label" data-i18n="srvTrDeeplKeyLabel">DeepL API Key（留空保留）</span>
+            <input id="srv-tr-deepl-key" type="password" class="input" autocomplete="off">
+          </label>
+          <label class="option-group">
+            <span class="option-label" data-i18n="srvTrOpenaiBaseLabel">OpenAI Base URL</span>
+            <input id="srv-tr-openai-base" type="text" class="input" placeholder="https://api.openai.com/v1">
+          </label>
+          <label class="option-group">
+            <span class="option-label" data-i18n="srvTrOpenaiKeyLabel">OpenAI API Key（留空保留）</span>
+            <input id="srv-tr-openai-key" type="password" class="input" autocomplete="off">
+          </label>
+          <label class="option-group">
+            <span class="option-label" data-i18n="srvTrOpenaiModelLabel">OpenAI 模型</span>
+            <input id="srv-tr-openai-model" type="text" class="input" placeholder="gpt-4o-mini">
+          </label>
+        </div>
+        <div class="option-group">
+          <label for="srv-tr-glossary" class="option-label" data-i18n="srvTrGlossaryLabel">术语表（每行 `原文 = 译文`）</label>
+          <textarea id="srv-tr-glossary" class="textarea" rows="3"></textarea>
+        </div>
+      </section>
+
+      <section class="card section-card">
+        <div class="section-header">
+          <h2 class="section-title" data-i18n="localSettingsTitle">浏览器本地设置</h2>
+        </div>
+        <div class="option-group">
+          <label for="token-input" class="option-label" data-i18n="tokenLabel">访问 Token（Bearer 鉴权，仅存本地浏览器）</label>
+          <div class="token-row">
+            <input id="token-input" type="password" class="input" autocomplete="off" data-i18n-placeholder="tokenPlaceholder" placeholder="服务端未开启鉴权可留空">
+            <button type="button" id="token-vis-btn" class="btn btn-ghost btn-sm" data-i18n="showBtn">显示</button>
+            <button type="button" id="token-save-btn" class="btn btn-primary btn-sm" data-i18n="saveBtn">保存</button>
+            <button type="button" id="token-clear-btn" class="btn btn-ghost btn-sm" data-i18n="clearBtn">清空</button>
+          </div>
+          <div id="token-hint" class="option-hint" data-i18n="tokenHint">修改布局或忽略规则后，点击“识别当前”即可按新规则重新识别。</div>
+        </div>
+        <div class="inline-group wrap-row">
+          <span class="option-hint" data-i18n="localHint">识别页的红框忽略区域与排版选项实时保存在当前浏览器 localStorage。</span>
+        </div>
+      </section>
+    </div>
+
+    <section class="card section-card">
+      <div class="section-header wrap-row">
+        <div class="inline-group">
+          <h2 class="section-title" data-i18n="logsTitle">运行日志</h2>
+          <span id="logs-path" class="option-hint"></span>
+        </div>
+        <div class="inline-group">
+          <button type="button" id="logs-refresh-btn" class="btn btn-ghost btn-sm" data-i18n="refreshBtn">刷新</button>
+          <button type="button" id="logs-copy-btn" class="btn btn-secondary btn-sm" data-i18n="copyBtn">复制</button>
+          <button type="button" id="logs-dl-btn" class="btn btn-primary btn-sm" data-i18n="logsDlBtn">下载 rumi.log</button>
+        </div>
+      </div>
+      <div id="logs-error" class="inline-alert inline-alert-danger" hidden></div>
+      <pre id="logs-view" class="logs-view">—</pre>
+    </section>
+  </main>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+</body>
+</html>

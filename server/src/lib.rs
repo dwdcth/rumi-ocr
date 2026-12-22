@@ -16,6 +16,7 @@
 pub mod config;
 pub mod dispatch;
 pub mod http;
+pub mod web;
 
 pub use config::{AppConfig, EngineChoice};
 pub use dispatch::{OcrInput, Recognizer, UmiLine};

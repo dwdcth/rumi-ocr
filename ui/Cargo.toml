@@ -13,33 +13,25 @@ ct2-dnnl = ["rumi-translate/ct2-dnnl"]
 ct2-prebuilt = ["rumi-translate/ct2-prebuilt"]
 
 [dependencies]
-# Dioxus 0.7 桌面壳（wry/WebKitGTK）；launch_cfg 在 0.7 已不存在，用 LaunchBuilder
-dioxus = { version = "0.7", features = ["desktop"] }
+# CPUI 0.4.3 桌面壳（纯 CPU 渲染，零 WebKitGTK/GPU 依赖）
+cpui = "0.4.3"
+cpui-desktop = "0.4.3"
+cpui-notify = "0.4.3"
+# 共享后端核心（settings/logger/plugins/pipeline/RumiBackend，与 rumi-server 共用）
+rumi-core = { path = "../core" }
 # 截图核心（探测 + 三种捕获）
 rumi-capture = { path = "../capture" }
 # OCR 引擎（全局单例，后台线程调用；见 ../ocr）
 rumi-ocr = { path = "../ocr" }
-# 翻译核心（ct2rs 编译在此 crate；translate-spec-ui.md §6）
-# default-features = false：由本 crate [features] 透传，避免 --no-default-features
-# 构建预编译/龙芯模式时被隐式拉回 ct2-dnnl（onednn-src）
+# 翻译核心（default-features = false：由本 crate [features] 透传，防预编译/龙芯被拉回 onednn-src）
 rumi-translate = { path = "../translate", default-features = false }
-# 与 server 同款：ort-sys 走 pkg-config 动态链系统 libonnxruntime。ui 链接
-# translate（静态 protobuf-lite，经 ct2rs→sentencepiece-sys）后，静态 ort-sys
-# 内嵌的第二份 protobuf 会与之 duplicate symbol / 运行期互劫持——动态 ORT +
-# 工作区 --exclude-libs,ALL（见 .cargo/config.toml）后两份各归各位。
-# 系统依赖：pacman -S onnxruntime（≥1.17）。
-ort-sys = { version = "=2.0.0-rc.13", features = ["pkg-config"] }
 # 插件 worker（M2）：引擎切换到 plugin:<name> 时经 PluginProcess 识图（runBytes）
 plugins-worker = { path = "../plugins-worker" }
-# 结果图 base64 data-URL 内嵌显示
-base64 = "0.22"
 # RGBA Frame → PNG 内存编码
 image = { version = "0.25", default-features = false, features = ["png"] }
-# 剪贴板（逐行/全部复制）。任务书写 arboard 0.2，但 0.2 无 Wayland 支持
-# （wl-clipboard-rs 数据源 3.1 才加入），本机为 Wayland，故用 3.x —— 已在交付报告注明
+# 剪贴板（逐行/全部复制 + Wayland 粘贴图像）。保留 arboard 3.x 以确保纯 Wayland 数据源稳定
 arboard = { version = "3", features = ["wayland-data-control"] }
-rfd = "0.15"
-# std 线程结果经 oneshot 回到 dioxus spawn
+# 异步辅助（Capture 调用驱动）
 futures = "0.3"
 # M3b：设置持久化 config.toml + 插件 options 值（serde_json::Value 传给 worker init/start）
 serde = { version = "1", features = ["derive"] }
@@ -49,12 +41,7 @@ toml = "0.9"
 dirs = "6"
 # P2 #12：设置页忽略正则的行内校验（识别管线本体在 ocr crate 的 PostRules）
 regex = "1"
-# J2 #4：识别完成提示音（无资产文件，运行时合成两短音）。ustc 镜像有 0.20.x，
-# API 与 0.19 同形（OutputStream::try_default 返回 (stream, handle) 元组）。
-rodio = "0.20"
+# J2 #4：识别完成提示音（无资产文件，运行时合成两短音，关闭默认音频解码器瘦身）。
+rodio = { version = "0.20", default-features = false }
 # 运行日志时间戳（本地时区 %Y-%m-%d %H:%M:%S）；已在依赖树，声明直用零成本
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-
-# 桌面通知仅 Linux（zbus）；Win/macOS 接系统通知留 TODO
-[target.'cfg(target_os = "linux")'.dependencies]
-notify-rust = "4"

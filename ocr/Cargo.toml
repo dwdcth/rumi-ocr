@@ -12,8 +12,11 @@ name = "rumi-ocr-cli"
 path = "src/bin/rumi_ocr_cli.rs"
 
 [dependencies]
-# oar-ocr 必须 git 版：crates.io 0.1.1 是旧版，没有 auto-download（主管实测）
-oar-ocr = { git = "https://github.com/GreatV/oar-ocr", features = ["auto-download"] }
+# oar-ocr 必须 git 版：crates.io 0.1.1 是旧版，没有 auto-download；
+# 关闭 default 的 download-binaries，改为通过 ort load-dynamic 运行时动态加载
+# 随包共享的 libonnxruntime.{so,dylib,dll}（大幅瘦身并消除跨平台链接/protobuf 冲突）。
+oar-ocr = { git = "https://github.com/GreatV/oar-ocr", default-features = false, features = ["simd", "auto-download"] }
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic"] }
 # 与 oar-ocr 同为 image 0.25，同一 crate 实例，RgbImage 直接互通；
 # 对外统一图像载体 image::RgbaImage（K2：不依赖 rumi-capture）；
 # png/jpeg/webp：load_frame / load_frame_from_bytes 支持的三种输入格式

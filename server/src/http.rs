@@ -1,46 +1,27 @@
-//! axum 0.8 路由与生命周期。
+//! axum 0.8 路由与生命周期（复用 `rumi-core`）。
 //!
-//! 路由（Umi 兼容子集，M3 §5）：
-//! - `GET /`、`GET /api`：健康与状态 JSON
-//! - `POST /api/ocr`：body `{"base64": ...}` 或 `{"path": ...}` →
-//!   成功 `{"code":100,"data":[{"text","box","score"}],"count":N,"ignored":M}`，
-//!   失败 `{"code":102,"data":"<错误>"}`（HTTP 200）
-//!
-//! 扩展参数（P2 #11/#12/#14，Rumi 侧新增，Umi 客户端忽略未知字段不受影响）：
-//! - `layout`：排版解析，`"by_line"`（默认）| `"merge_para"` | `"natural_para"`；
-//!   非法值报 `{code:102}`
-//! - `rule`：`layout` 的别名（Umi 原生参数名）；两者同传且不一致报 `{code:102}`，
-//!   一致或只传其一则正常生效
-//! - `ignore`：正则字符串数组，任一命中（整行 match）的识别行被剔除
-//!
-//! 成功响应在存在**编译失败的忽略正则**时附 `"bad_regex": ["原正则", ...]`
-//! （Wave1-B 遗留收尾；空数组省略字段以保持对旧客户端的响应形状兼容）。
-//! PDF 文件路径（`.pdf`，不分大小写）走 `rumi_ocr::load_pdf` 分页识别后跨页合并。
-//!
-//! `count` = 过滤/合并后的输出条数（= data 长度）；`ignored` = 被忽略规则剔除的行数。
-//!
-//! 鉴权（可选，默认关）：配置 token 后，请求须带 `?token=<t>` 或
-//! `Authorization: Bearer <t>`，否则 401 + `{code:102}`。
-//!
-//! 翻译扩展路由（Rumi 新增面，非 Umi 协议；核心逻辑在 rumi-translate）：
-//! - `POST /api/translate`：body `{"text"|"texts","from","to","engine","polish",...}` →
-//!   成功 `{"texts":[...],"engine":"...","elapsed_ms":N}`；
-//!   失败按性质给真实状态码 400（参数/引擎名/离线模型缺失）/502（在线网络），
-//!   body `{"error":"<原因>"}`（不复用 Umi 的 code:102——那是对 Umi 客户端的兼容形状，
-//!   翻译端点无兼容包袱，规格要求状态码区分错误性质）
-//! - `GET /api/translate/models`：内置模型清单 + 安装状态 + 导入包
-//! - `POST /api/translate/models/install`：body `{"key":"en_zh"}` 同步装完才返回
-//! - `POST /api/translate/doc`：文档翻译（input/output 路径 + 引擎/策略，同步完成）
-//!   （大文件分钟级，客户端请自设超时）
+//! 路由：
+//! - `GET /`：浏览器（`Accept: text/html`）返回内嵌离线 Web UI，API 客户端（及 `?format=json`）返回状态 JSON
+//! - `GET /api`：状态 JSON（恒为 JSON，不鉴权）
+//! - `GET /web`、`GET /assets/app.css`、`GET /assets/app.js`、`GET /favicon.svg`：内嵌 Web UI 资源
+//! - `POST /api/ocr`：图片 / PDF（base64 或 path）、`layout`/`rule`、`ignore`、`formula`、`ignore_regions`、`with_qr`
+//! - `POST /api/pdf/dual`：导出双层可搜索 PDF（`pages` 或 `pdf_base64`）
+//! - `POST /api/qr/scan` / `POST /api/qr/make`：二维码扫码与生成
+//! - `GET /api/settings` / `POST /api/settings`：读取/同步 `config.toml`（不回传明文 token）
+//! - `GET /api/plugins` / `POST /api/plugins/native` / `GET /api/plugins/{name}` / `POST /api/plugins/{name}`
+//! - `GET /api/logs`：查看或下载运行日志
+//! - `POST /api/translate` / `POST /api/translate/doc` / `POST /api/translate/doc_upload`
+//! - `GET /api/translate/models` / `POST /api/translate/models/install` / `POST /api/translate/models/remove`
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,10 +29,17 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::config::default_config_path;
-use crate::dispatch::{OcrInput, OcrOptions, Recognizer};
+use crate::dispatch::{OcrInput, Recognizer, UmiLine};
+use crate::web;
+use rumi_core::pipeline::{self, OcrRequestOpts};
+use rumi_core::settings::{MAX_IGNORE_REGIONS, Settings};
 use rumi_ocr::postprocess::Layout;
 
-/// 共享状态：识别器（内部自持配置热加载与插件缓存）。
+/// 请求体大小上限（64 MiB，容纳多页 PDF / 4K 图像 base64 上传）。
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_LOG_TAIL: usize = 64 * 1024;
+const MAX_LOG_TAIL: usize = 1024 * 1024;
+
 #[derive(Clone)]
 pub struct AppState {
     pub rec: Arc<Recognizer>,
@@ -59,22 +47,68 @@ pub struct AppState {
 
 pub fn build_router(rec: Arc<Recognizer>) -> Router {
     Router::new()
-        .route("/", get(status))
+        .route("/", get(root))
         .route("/api", get(status))
+        .route("/web", get(web::index_html))
+        .route("/assets/app.css", get(web::asset_css))
+        .route("/assets/app.js", get(web::asset_js))
+        .route("/favicon.svg", get(web::favicon_svg))
         .route("/api/ocr", post(api_ocr))
+        .route("/api/pdf/dual", post(api_pdf_dual))
+        .route("/api/qr/scan", post(api_qr_scan))
+        .route("/api/qr/make", post(api_qr_make))
+        .route("/api/settings", get(api_settings_get).post(api_settings_set))
+        .route("/api/plugins", get(api_plugins_list))
+        .route("/api/plugins/native", post(api_plugins_native))
+        .route(
+            "/api/plugins/{name}",
+            get(api_plugin_info).post(api_plugin_save),
+        )
+        .route("/api/logs", get(api_logs))
         .route("/api/translate", post(api_translate))
         .route("/api/translate/doc", post(api_translate_doc))
+        .route("/api/translate/doc_upload", post(api_translate_doc_upload))
         .route("/api/translate/models", get(api_translate_models))
         .route(
             "/api/translate/models/install",
             post(api_translate_models_install),
         )
+        .route(
+            "/api/translate/models/remove",
+            post(api_translate_models_remove),
+        )
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(AppState { rec })
 }
 
-/// `GET /`：健康与状态。
-async fn status(State(st): State<AppState>) -> Json<Value> {
+fn check_auth(
+    st: &AppState,
+    q: &HashMap<String, String>,
+    headers: &HeaderMap,
+) -> Option<Response> {
     let cfg = st.rec.config();
+    let expect = cfg.token()?;
+    let given = q.get("token").map(String::as_str).or_else(|| {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+    });
+    if given != Some(expect) {
+        return Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "code": 102, "data": "token 校验失败" })),
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+fn status_json(st: &AppState) -> Json<Value> {
+    let cfg = st.rec.config();
+    let s = cfg.settings();
     Json(json!({
         "status": "ok",
         "app": "Rumi",
@@ -83,62 +117,91 @@ async fn status(State(st): State<AppState>) -> Json<Value> {
         "port": cfg.port(),
         "token_auth": cfg.token().is_some(),
         "uptime_s": st.rec.started.elapsed().as_secs(),
+        "formula_mode": s.formula_mode,
+        "layout": s.layout,
     }))
 }
 
-/// `POST /api/ocr` 请求体。
-#[derive(serde::Deserialize, Default)]
+fn sanitized_settings_json(st: &AppState, s: &Settings) -> Value {
+    json!({
+        "engine": s.engine,
+        "http_port": s.http_port,
+        "lang": s.lang,
+        "theme": s.theme,
+        "layout": s.layout,
+        "ignore_rules": s.ignore_rules,
+        "ignore_regions": s.ignore_regions,
+        "formula_mode": s.formula_mode,
+        "token_auth": s.token_opt().is_some(),
+        "active_worker_pid": st.rec.backend().active_worker_pid(),
+        "translate": {
+            "engine": s.translate.engine,
+            "compute": s.translate.compute,
+            "polish": s.translate.polish,
+            "auto_ocr": s.translate.auto_ocr,
+            "last_from": s.translate.last_from,
+            "last_to": s.translate.last_to,
+            "doc_layout": s.translate.doc_layout,
+            "deepl_pro": s.translate.deepl_pro,
+            "deeplx_url": s.translate.deeplx_url,
+            "openai_base_url": s.translate.openai_base_url,
+            "openai_model": s.translate.openai_model,
+            "has_deepl_key": !s.translate.deepl_api_key.is_empty(),
+            "has_openai_key": !s.translate.openai_api_key.is_empty(),
+            "glossary": s.translate.glossary,
+            "mirror_argos": s.translate.mirror_argos,
+            "mirror_hf": s.translate.mirror_hf,
+            "mirror_github": s.translate.mirror_github,
+        },
+    })
+}
+
+async fn root(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let force_json = q
+        .get("format")
+        .is_some_and(|v| v.eq_ignore_ascii_case("json"));
+    let mut resp = if !force_json && web::accept_wants_html(&headers) {
+        web::index_html().await
+    } else {
+        status_json(&st).into_response()
+    };
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept"));
+    resp
+}
+
+async fn status(State(st): State<AppState>) -> Json<Value> {
+    status_json(&st)
+}
+
+#[derive(Deserialize, Default)]
 struct OcrBody {
     base64: Option<String>,
     path: Option<String>,
-    /// 排版解析："by_line"（默认）| "merge_para" | "natural_para"
+    filename: Option<String>,
     layout: Option<String>,
-    /// `layout` 的别名（Umi 原生参数名）；与 layout 同传且不一致时报 102
     rule: Option<String>,
-    /// 忽略规则：任一正则整行命中的行被剔除
     #[serde(default)]
     ignore: Vec<String>,
+    formula: Option<bool>,
+    #[serde(default)]
+    ignore_regions: Vec<[f32; 4]>,
+    #[serde(default)]
+    with_qr: bool,
 }
 
-/// layout 字符串 → 排版策略；未知值返回 None（HTTP 层报 102）。
-fn parse_layout(s: &str) -> Option<Layout> {
-    match s {
-        "by_line" => Some(Layout::ByLine),
-        "merge_para" => Some(Layout::MergePara),
-        "natural_para" => Some(Layout::NaturalPara),
-        _ => None,
-    }
-}
-
-/// `POST /api/ocr`：解析 body → spawn_blocking 识别 → Umi 格式 JSON。
-///
-/// 任何失败（坏 JSON / 缺参数 / 文件不存在 / 引擎报错）都返回 HTTP 200 +
-/// `{"code":102,"data":"<原因>"}`，对齐 Umi 的错误形状；
-/// 仅鉴权失败返回 401。
 async fn api_ocr(
     State(st): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    // 可选鉴权：query token 优先，其次 Authorization: Bearer
-    if let Some(expect) = st.rec.config().token() {
-        let given = q
-            .get("token")
-            .map(|s| s.as_str())
-            .or_else(|| {
-                headers
-                    .get(axum::http::header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.strip_prefix("Bearer "))
-            });
-        if given != Some(expect) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "code": 102, "data": "token 校验失败" })),
-            )
-                .into_response();
-        }
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
     }
 
     let parsed: OcrBody = match serde_json::from_slice(&body) {
@@ -153,8 +216,10 @@ async fn api_ocr(
         return umi_error("缺少参数：需要 base64 或 path 之一");
     };
 
-    // 排版解析参数：`layout`（Rumi 命名）/ `rule`（Umi 原生别名）。
-    // 省略/空串 = 按行（默认）；两者同传且不一致 → code 102（不做静默择一）。
+    if parsed.ignore_regions.len() > MAX_IGNORE_REGIONS {
+        return umi_error(format!("ignore_regions 最多 {MAX_IGNORE_REGIONS} 个"));
+    }
+
     let layout_s = parsed.layout.as_deref().filter(|s| !s.is_empty());
     let rule_s = parsed.rule.as_deref().filter(|s| !s.is_empty());
     let (chosen, origin) = match (layout_s, rule_s) {
@@ -170,7 +235,7 @@ async fn api_ocr(
     let layout = if chosen.is_empty() {
         Layout::ByLine
     } else {
-        match parse_layout(chosen) {
+        match pipeline::parse_layout_strict(chosen) {
             Some(l) => l,
             None => {
                 return umi_error(format!(
@@ -179,23 +244,44 @@ async fn api_ocr(
             }
         }
     };
-    let opts = OcrOptions { layout, ignore: parsed.ignore };
 
-    // 识别是阻塞的（ONNX 推理 / 子进程），丢进阻塞线程池
+    let opts = OcrRequestOpts {
+        layout,
+        ignore: parsed.ignore,
+        formula: parsed.formula,
+        ignore_regions: parsed.ignore_regions,
+        with_qr: parsed.with_qr,
+    };
+    let filename = parsed.filename;
     let rec = st.rec.clone();
-    match tokio::task::spawn_blocking(move || rec.recognize_opts(input, &opts)).await {
+    match tokio::task::spawn_blocking(move || rec.recognize_full(input, filename.as_deref(), &opts))
+        .await
+    {
         Ok(Ok(outcome)) => {
             let count = outcome.lines.len();
-            // Umi 兼容基座；扩展字段只在非默认时附加，旧客户端忽略未知字段不受影响
+            rumi_core::logger::info(
+                "server",
+                format!(
+                    "ocr ok count={count} ignored={} qr={} pages={}",
+                    outcome.ignored,
+                    outcome.qr.len(),
+                    outcome.pages.len()
+                ),
+            );
             let mut body = json!({
                 "code": 100,
                 "data": outcome.lines,
                 "count": count,
                 "ignored": outcome.ignored,
             });
-            // 编译失败的忽略正则原样上报（Wave1-B 遗留收尾）；空时省略字段保持兼容
             if !outcome.bad_regex.is_empty() {
                 body["bad_regex"] = json!(outcome.bad_regex);
+            }
+            if !outcome.qr.is_empty() {
+                body["qr"] = json!(outcome.qr);
+            }
+            if !outcome.pages.is_empty() {
+                body["pages"] = json!(outcome.pages);
             }
             Json(body).into_response()
         }
@@ -204,21 +290,532 @@ async fn api_ocr(
     }
 }
 
-/// Umi 兼容错误响应：HTTP 200 + `{"code":102,"data":"<原因>"}`。
+#[derive(Deserialize)]
+struct DualPdfPageInput {
+    base64: String,
+    lines: Vec<UmiLine>,
+}
+
+#[derive(Deserialize, Default)]
+struct DualPdfBody {
+    pages: Option<Vec<DualPdfPageInput>>,
+    pdf_base64: Option<String>,
+    #[serde(default)]
+    ignore: Vec<String>,
+    #[serde(default)]
+    ignore_regions: Vec<[f32; 4]>,
+    filename: Option<String>,
+}
+
+fn safe_pdf_download_name(raw: Option<&str>) -> String {
+    let stem = raw
+        .and_then(|s| std::path::Path::new(s).file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or("rumi");
+    let clean: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean = clean.trim_matches('.');
+    let clean = if clean.is_empty() { "rumi" } else { clean };
+    format!("{clean}.searchable.pdf")
+}
+
+async fn api_pdf_dual(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+
+    let parsed: DualPdfBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return bad_request(format!("请求体不是合法 JSON：{e}")),
+    };
+    if parsed.ignore_regions.len() > MAX_IGNORE_REGIONS {
+        return bad_request(format!("ignore_regions 最多 {MAX_IGNORE_REGIONS} 个"));
+    }
+    let dl_name = safe_pdf_download_name(parsed.filename.as_deref());
+    let backend = st.rec.backend().clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        if let Some(pdf_b64) = parsed.pdf_base64.filter(|s| !s.trim().is_empty()) {
+            let pdf_bytes = pipeline::decode_base64_payload(&pdf_b64)?;
+            backend.export_dual_pdf_from_pdf_bytes(
+                &pdf_bytes,
+                &parsed.ignore,
+                &parsed.ignore_regions,
+            )
+        } else if let Some(pages_in) = parsed.pages.filter(|p| !p.is_empty()) {
+            let mut pages = Vec::with_capacity(pages_in.len());
+            for p in pages_in {
+                let bytes = pipeline::decode_base64_payload(&p.base64)?;
+                let png = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    bytes
+                } else {
+                    let img = rumi_ocr::load_frame_from_bytes(&bytes).map_err(|e| e.to_string())?;
+                    pipeline::frame_to_png(&img)?
+                };
+                pages.push((png, p.lines));
+            }
+            backend.export_dual_pdf_from_pages(&pages, &parsed.ignore)
+        } else {
+            Err("缺少参数：需要 pages 或 pdf_base64 之一".into())
+        }
+    })
+    .await;
+
+    match res {
+        Ok(Ok((pdf_bytes, stats))) => {
+            rumi_core::logger::info(
+                "server",
+                format!(
+                    "pdf/dual ok bytes={} written={} skipped={}",
+                    pdf_bytes.len(),
+                    stats.written,
+                    stats.skipped
+                ),
+            );
+            let mut resp = (StatusCode::OK, pdf_bytes).into_response();
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/pdf"),
+            );
+            if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{dl_name}\"")) {
+                h.insert(header::CONTENT_DISPOSITION, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&stats.written.to_string()) {
+                h.insert("x-rumi-written", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&stats.skipped.to_string()) {
+                h.insert("x-rumi-skipped", v);
+            }
+            resp
+        }
+        Ok(Err(msg)) => bad_request(msg),
+        Err(e) => bad_request(format!("双层 PDF 任务失败：{e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct QrScanBody {
+    base64: String,
+}
+
+async fn api_qr_scan(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+
+    let parsed: QrScanBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return umi_error(format!("请求体不是合法 JSON：{e}")),
+    };
+    let backend = st.rec.backend().clone();
+    match tokio::task::spawn_blocking(move || {
+        let bytes = pipeline::decode_base64_payload(&parsed.base64)?;
+        backend.scan_qr_bytes(&bytes)
+    })
+    .await
+    {
+        Ok(Ok(texts)) => Json(json!({ "code": 100, "data": texts })).into_response(),
+        Ok(Err(msg)) => umi_error(msg),
+        Err(e) => umi_error(format!("扫码任务失败：{e}")),
+    }
+}
+
+#[derive(Deserialize)]
+struct QrMakeBody {
+    text: String,
+    scale: Option<u8>,
+}
+
+async fn api_qr_make(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+
+    let parsed: QrMakeBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return bad_request(format!("请求体不是合法 JSON：{e}")),
+    };
+    let scale = parsed.scale.unwrap_or(8);
+    if !(1..=32).contains(&scale) {
+        return bad_request("scale 需在 1..=32 之间");
+    }
+    if parsed.text.is_empty() {
+        return bad_request("text 不能为空");
+    }
+    let backend = st.rec.backend().clone();
+    match tokio::task::spawn_blocking(move || backend.make_qr_png(&parsed.text, scale)).await {
+        Ok(Ok(png)) => {
+            let mut resp = (StatusCode::OK, png).into_response();
+            resp.headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+            resp
+        }
+        Ok(Err(msg)) => bad_request(msg),
+        Err(e) => bad_request(format!("二维码生成任务失败：{e}")),
+    }
+}
+
+async fn api_settings_get(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+    let s = st.rec.backend().load_settings();
+    Json(json!({ "code": 100, "settings": sanitized_settings_json(&st, &s) })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct TranslateSettingsPatch {
+    engine: Option<String>,
+    compute: Option<String>,
+    polish: Option<bool>,
+    auto_ocr: Option<bool>,
+    last_from: Option<String>,
+    last_to: Option<String>,
+    doc_layout: Option<String>,
+    deepl_api_key: Option<String>,
+    deepl_pro: Option<bool>,
+    deeplx_url: Option<String>,
+    openai_base_url: Option<String>,
+    openai_api_key: Option<String>,
+    openai_model: Option<String>,
+    glossary: Option<String>,
+    mirror_argos: Option<String>,
+    mirror_hf: Option<String>,
+    mirror_github: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct SettingsPatchBody {
+    engine: Option<String>,
+    layout: Option<String>,
+    ignore_rules: Option<Vec<String>>,
+    ignore_regions: Option<Vec<[f32; 4]>>,
+    formula_mode: Option<bool>,
+    lang: Option<String>,
+    theme: Option<String>,
+    translate: Option<TranslateSettingsPatch>,
+}
+
+async fn api_settings_set(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+
+    let patch: SettingsPatchBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return umi_error(format!("请求体不是合法 JSON：{e}")),
+    };
+    if let Some(ref l) = patch.layout
+        && pipeline::parse_layout_strict(l).is_none()
+    {
+        return umi_error(format!(
+            "非法 layout：{l}（可选 by_line / merge_para / natural_para）"
+        ));
+    }
+    if let Some(ref regs) = patch.ignore_regions
+        && regs.len() > MAX_IGNORE_REGIONS
+    {
+        return umi_error(format!("ignore_regions 最多 {MAX_IGNORE_REGIONS} 个"));
+    }
+
+    let drop_worker = patch
+        .engine
+        .as_deref()
+        .is_some_and(|e| e.trim() == "native");
+    let res = st.rec.backend().update_settings(|s| {
+        if let Some(e) = patch.engine {
+            s.engine = e.trim().to_string();
+        }
+        if let Some(l) = patch.layout {
+            s.layout = l;
+        }
+        if let Some(r) = patch.ignore_rules {
+            s.ignore_rules = r
+                .into_iter()
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+        }
+        if let Some(regs) = patch.ignore_regions {
+            s.ignore_regions = regs;
+        }
+        if let Some(fm) = patch.formula_mode {
+            s.formula_mode = fm;
+        }
+        if let Some(lang) = patch.lang {
+            s.lang = lang;
+        }
+        if let Some(theme) = patch.theme
+            && (theme == "light" || theme == "dark")
+        {
+            s.theme = theme;
+        }
+        if let Some(tr) = patch.translate {
+            if let Some(v) = tr.engine { s.translate.engine = v; }
+            if let Some(v) = tr.compute { s.translate.compute = v; }
+            if let Some(v) = tr.polish { s.translate.polish = v; }
+            if let Some(v) = tr.auto_ocr { s.translate.auto_ocr = v; }
+            if let Some(v) = tr.last_from { s.translate.last_from = v; }
+            if let Some(v) = tr.last_to { s.translate.last_to = v; }
+            if let Some(v) = tr.doc_layout { s.translate.doc_layout = v; }
+            if let Some(v) = tr.deepl_api_key { s.translate.deepl_api_key = v; }
+            if let Some(v) = tr.deepl_pro { s.translate.deepl_pro = v; }
+            if let Some(v) = tr.deeplx_url { s.translate.deeplx_url = v; }
+            if let Some(v) = tr.openai_base_url { s.translate.openai_base_url = v; }
+            if let Some(v) = tr.openai_api_key { s.translate.openai_api_key = v; }
+            if let Some(v) = tr.openai_model { s.translate.openai_model = v; }
+            if let Some(v) = tr.glossary { s.translate.glossary = v; }
+            if let Some(v) = tr.mirror_argos { s.translate.mirror_argos = v; }
+            if let Some(v) = tr.mirror_hf { s.translate.mirror_hf = v; }
+            if let Some(v) = tr.mirror_github { s.translate.mirror_github = v; }
+        }
+        Ok(())
+    });
+
+    match res {
+        Ok(updated) => {
+            if drop_worker {
+                let be = st.rec.backend().clone();
+                let _ = tokio::task::spawn_blocking(move || be.drop_plugin_worker()).await;
+            }
+            let bad = rumi_core::settings::bad_ignore_rules(&updated.ignore_rules);
+            rumi_core::logger::info("server", format!("settings updated engine={}", updated.engine));
+            Json(json!({
+                "code": 100,
+                "settings": sanitized_settings_json(&st, &updated),
+                "bad_regex": bad,
+            }))
+            .into_response()
+        }
+        Err(e) => umi_error(e),
+    }
+}
+
+async fn api_plugins_list(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+    let backend = st.rec.backend();
+    Json(json!({
+        "code": 100,
+        "engine": backend.engine_now().label(),
+        "active_worker_pid": backend.active_worker_pid(),
+        "plugins": backend.list_plugins(),
+    }))
+    .into_response()
+}
+
+async fn api_plugins_native(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+    let backend = st.rec.backend().clone();
+    match tokio::task::spawn_blocking(move || backend.switch_engine_native()).await {
+        Ok(Ok(_)) => {
+            rumi_core::logger::info("server", "plugins switched to native".into());
+            Json(json!({ "code": 100, "engine": "native" })).into_response()
+        }
+        Ok(Err(e)) => umi_error(e),
+        Err(e) => umi_error(format!("切回 native 失败：{e}")),
+    }
+}
+
+async fn api_plugin_info(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+    if let Err(msg) = rumi_core::plugins::validate_plugin_name(&name) {
+        return bad_request(msg);
+    }
+    let backend = st.rec.backend().clone();
+    let name_clone = name.clone();
+    match tokio::task::spawn_blocking(move || {
+        let info = backend.plugin_info(&name_clone)?;
+        let saved = backend
+            .load_settings()
+            .plugins
+            .get(&info.name)
+            .cloned()
+            .unwrap_or_default();
+        Ok::<_, String>((info, saved))
+    })
+    .await
+    {
+        Ok(Ok((info, saved))) => {
+            let global_fields = rumi_core::plugins::parse_schema(&info.global_options);
+            let local_fields = rumi_core::plugins::parse_schema(&info.local_options);
+            Json(json!({
+                "code": 100,
+                "name": info.name,
+                "group": info.group,
+                "global_fields": global_fields,
+                "local_fields": local_fields,
+                "global_values": saved.global,
+                "local_values": saved.local,
+            }))
+            .into_response()
+        }
+        Ok(Err(msg)) => umi_error(msg),
+        Err(e) => umi_error(format!("读取插件信息失败：{e}")),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct PluginSaveBody {
+    #[serde(default)]
+    global: BTreeMap<String, String>,
+    #[serde(default)]
+    local: BTreeMap<String, String>,
+    #[serde(default)]
+    activate: bool,
+}
+
+async fn api_plugin_save(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+    if let Err(msg) = rumi_core::plugins::validate_plugin_name(&name) {
+        return bad_request(msg);
+    }
+    let parsed: PluginSaveBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return umi_error(format!("请求体不是合法 JSON：{e}")),
+    };
+    let backend = st.rec.backend().clone();
+    let name_clone = name.clone();
+    match tokio::task::spawn_blocking(move || {
+        backend.save_plugin_options(&name_clone, parsed.global, parsed.local, parsed.activate)
+    })
+    .await
+    {
+        Ok(Ok(updated)) => {
+            rumi_core::logger::info(
+                "server",
+                format!("plugin saved name={name} activate={}", parsed.activate),
+            );
+            Json(json!({
+                "code": 100,
+                "engine": updated.engine,
+                "active_worker_pid": st.rec.backend().active_worker_pid(),
+            }))
+            .into_response()
+        }
+        Ok(Err(msg)) => umi_error(msg),
+        Err(e) => umi_error(format!("保存插件配置失败：{e}")),
+    }
+}
+
+async fn api_logs(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+    let download = q
+        .get("download")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if download {
+        let text = rumi_core::logger::read_all();
+        let mut resp = (StatusCode::OK, text).into_response();
+        let h = resp.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        h.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment; filename=\"rumi.log\""),
+        );
+        return resp;
+    }
+
+    let max_bytes = q
+        .get("tail")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_LOG_TAIL)
+        .clamp(1, MAX_LOG_TAIL);
+    Json(json!({
+        "code": 100,
+        "path": rumi_core::logger::log_path().display().to_string(),
+        "text": rumi_core::logger::tail(max_bytes),
+    }))
+    .into_response()
+}
+
 fn umi_error(msg: impl Into<String>) -> Response {
-    (StatusCode::OK, Json(json!({ "code": 102, "data": msg.into() }))).into_response()
+    (
+        StatusCode::OK,
+        Json(json!({ "code": 102, "data": msg.into() })),
+    )
+        .into_response()
+}
+
+fn bad_request(msg: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "code": 102, "data": msg.into() })),
+    )
+        .into_response()
 }
 
 // ---------------------------------------------------------------------------
-// 翻译 API（规格 E）：POST /api/translate + GET models + POST models/install。
-// 全部走 rumi-translate 同步 API，HTTP 层 spawn_blocking（CT2 推理 / 目录扫描 /
-// 模型下载都是阻塞活）。错误用真实状态码 + {"error":...}，理由见模块头注释。
+// 翻译 API（合并自 origin/main + 浏览器文件上传与语言包删除扩展）
 // ---------------------------------------------------------------------------
 
-/// `POST /api/translate` 请求体。text 与 texts 二选一（同给 400）；
-/// from/to 缺省 en→zh，engine 缺省 offline，polish 缺省 true（仅 to=zh 生效）。
-/// 在线引擎参数按 engine 取用，缺省不前置校验（缺 key/url 交 provider 报错 → 502），
-/// 与 UI「空串回退默认值」的语义一致（deeplx 空 url 回退 127.0.0.1:1188 等）。
 #[derive(serde::Deserialize, Default)]
 struct TranslateBody {
     text: Option<String>,
@@ -235,53 +832,103 @@ struct TranslateBody {
     openai_model: Option<String>,
 }
 
-/// engine 名 → [`rumi_translate::Engine`]；未知名返回 None（HTTP 层报 400）。
-fn parse_engine(name: &str, p: &TranslateBody) -> Option<rumi_translate::Engine> {
+fn parse_engine_with_settings(
+    name: &str,
+    p: &TranslateBody,
+    cfg: &rumi_core::settings::TranslateSettings,
+) -> Option<rumi_translate::Engine> {
     use rumi_translate::Engine;
     match name {
         "offline" => Some(Engine::Offline),
         "google" => Some(Engine::Google),
         "microsoft" => Some(Engine::Microsoft),
         "deepl" => Some(Engine::DeepL {
-            api_key: p.deepl_api_key.clone().unwrap_or_default(),
-            pro: p.deepl_pro.unwrap_or(false),
+            api_key: p
+                .deepl_api_key
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.deepl_api_key.clone()),
+            pro: p.deepl_pro.unwrap_or(cfg.deepl_pro),
         }),
         "deeplx" => Some(Engine::DeepLX {
-            url: p.deeplx_url.clone().unwrap_or_default(),
+            url: p
+                .deeplx_url
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.deeplx_url.clone()),
         }),
         "openai" => Some(Engine::OpenAI {
-            base_url: p.openai_base_url.clone().unwrap_or_default(),
-            api_key: p.openai_api_key.clone().unwrap_or_default(),
-            model: p.openai_model.clone().unwrap_or_default(),
-            // 术语表 v1 为 UI 设置面功能；HTTP 请求体不带 glossary（空=不注入）
-            glossary: Vec::new(),
+            base_url: p
+                .openai_base_url
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.openai_base_url.clone()),
+            api_key: p
+                .openai_api_key
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.openai_api_key.clone()),
+            model: p
+                .openai_model
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| cfg.openai_model.clone()),
+            glossary: rumi_translate::glossary::Glossary::parse(&cfg.glossary)
+                .terms
+                .into_iter()
+                .map(|t| (t.src, t.dst))
+                .collect(),
         }),
         _ => None,
     }
 }
 
-/// 翻译 API 错误响应：`<status>` + `{"error":"<原因>"}`。
-/// 与 /api/ocr 的 Umi 形状（HTTP 200 + code:102）刻意不同——翻译端点是
-/// Rumi 自有面，规格要求用状态码区分错误性质（400 参数/离线缺失、502 在线网络）。
+fn parse_doc_strategy(s: Option<&str>) -> Option<rumi_translate::docmt::BiStrategy> {
+    match s {
+        None | Some("inline") => Some(rumi_translate::docmt::BiStrategy::Inline),
+        Some("only") => Some(rumi_translate::docmt::BiStrategy::Only),
+        Some("appendix") => Some(rumi_translate::docmt::BiStrategy::Appendix),
+        Some("page") | Some("pagealt") => Some(rumi_translate::docmt::BiStrategy::PageAlt),
+        Some(_) => None,
+    }
+}
+
 fn translate_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
-/// `POST /api/translate`：统一翻译入口（离线模型走 engine::shared() 懒加载）。
-async fn api_translate(body: Bytes) -> Response {
+fn mirrors_from_core_settings(
+    s: &rumi_core::settings::TranslateSettings,
+) -> rumi_translate::download::Mirrors {
+    let mut m = rumi_translate::download::Mirrors::default();
+    if !s.mirror_argos.is_empty() {
+        m.argos_base = s.mirror_argos.trim_end_matches('/').into();
+    }
+    if !s.mirror_hf.is_empty() {
+        m.hf_hosts = vec![s.mirror_hf.clone()];
+    }
+    if !s.mirror_github.is_empty() {
+        m.github_prefixes = vec![s.mirror_github.trim_end_matches('/').into()];
+    }
+    m
+}
+
+async fn api_translate(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
     let parsed: TranslateBody = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => return translate_error(StatusCode::BAD_REQUEST, format!("请求体不是合法 JSON：{e}")),
     };
-
-    // text / texts 二选一：同给不做静默择一（与 layout/rule 冲突报 102 同思路）。
-    // 按引用匹配（不 move 字段）：parsed 后面还要整体借给 parse_engine
     let texts = match (&parsed.text, &parsed.texts) {
         (Some(_), Some(_)) => {
-            return translate_error(
-                StatusCode::BAD_REQUEST,
-                "text 与 texts 只能传其一（二选一）",
-            );
+            return translate_error(StatusCode::BAD_REQUEST, "text 与 texts 只能传其一（二选一）");
         }
         (Some(t), None) => vec![t.clone()],
         (None, Some(v)) => v.clone(),
@@ -289,25 +936,20 @@ async fn api_translate(body: Bytes) -> Response {
             return translate_error(StatusCode::BAD_REQUEST, "缺少参数：需要 text 或 texts 之一");
         }
     };
-
+    let tr_cfg = st.rec.backend().load_settings().translate;
     let engine_name = parsed.engine.clone().unwrap_or_else(|| "offline".to_string());
-    let Some(engine) = parse_engine(&engine_name, &parsed) else {
+    let Some(engine) = parse_engine_with_settings(&engine_name, &parsed, &tr_cfg) else {
         return translate_error(
             StatusCode::BAD_REQUEST,
             format!("未知引擎：{engine_name}（可选 offline / google / microsoft / deepl / deeplx / openai）"),
         );
     };
-
-    // 空输入短路：不进阻塞池，elapsed 恒 0（规格 §3）
     if texts.is_empty() {
         return Json(json!({ "texts": [], "engine": engine_name, "elapsed_ms": 0 })).into_response();
     }
-
     let from = parsed.from.unwrap_or_else(|| "en".to_string());
     let to = parsed.to.unwrap_or_else(|| "zh".to_string());
     let polish = parsed.polish.unwrap_or(true);
-
-    // 翻译是阻塞的（CT2 推理 / 在线 HTTP），丢进阻塞线程池（api_ocr 同款）
     let started = std::time::Instant::now();
     let offline = engine_name == "offline";
     match tokio::task::spawn_blocking(move || {
@@ -322,39 +964,35 @@ async fn api_translate(body: Bytes) -> Response {
         }))
         .into_response(),
         Ok(Err(msg)) => {
-            // 离线失败（模型未安装/加载/推理）→ 400，文案透传 engine 错误 Display；
-            // 在线失败（网络/鉴权/服务端错）→ 502（上游网关语义）
-            if offline {
-                translate_error(StatusCode::BAD_REQUEST, msg)
+            let status = if offline {
+                StatusCode::BAD_REQUEST
             } else {
-                translate_error(StatusCode::BAD_GATEWAY, msg)
-            }
+                StatusCode::BAD_GATEWAY
+            };
+            translate_error(status, msg)
         }
-        Err(e) => translate_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("翻译任务失败：{e}"),
-        ),
+        Err(_) => translate_error(StatusCode::INTERNAL_SERVER_ERROR, "翻译线程意外退出"),
     }
 }
 
-/// `POST /api/translate/doc`：文档翻译（解析→翻译→双语成品）。
-///
-/// body：`{"input":"/path/in", "output":"/path/out.md", "from":"en", "to":"zh",
-/// "strategy":"inline"(可选, inline|only|appendix|page), "polish":bool(可选)}`
-/// ＋ 与 /api/translate 同款的可选引擎参数（engine/deepl_api_key/...）。
-/// 输出格式按 output 扩展名分派（.md/.docx/.epub/.pdf/...）。
-/// 同步阻塞到完成（大文档分钟级，客户端自设超时——与 models/install 同款口径）。
-async fn api_translate_doc(body: Bytes) -> Response {
+async fn api_translate_doc(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
     #[derive(serde::Deserialize)]
     struct DocBody {
         input: String,
         output: String,
         from: Option<String>,
         to: Option<String>,
+        engine: Option<String>,
         strategy: Option<String>,
         polish: Option<bool>,
-        // 引擎参数（与 TranslateBody 同名字段对齐，经 parse_engine 复用）
-        engine: Option<String>,
         deepl_api_key: Option<String>,
         deepl_pro: Option<bool>,
         deeplx_url: Option<String>,
@@ -366,45 +1004,35 @@ async fn api_translate_doc(body: Bytes) -> Response {
         Ok(b) => b,
         Err(e) => return translate_error(StatusCode::BAD_REQUEST, format!("请求体不是合法 JSON：{e}")),
     };
+    let tr_cfg = st.rec.backend().load_settings().translate;
     let engine_name = b.engine.clone().unwrap_or_else(|| "offline".to_string());
-    // 引擎参数桥接：DocBody 字段借成 TranslateBody 形状喂 parse_engine
     let bridge = TranslateBody {
-        text: None,
-        texts: None,
-        from: None,
-        to: None,
-        engine: Some(engine_name.clone()),
-        polish: None,
         deepl_api_key: b.deepl_api_key.clone(),
         deepl_pro: b.deepl_pro,
         deeplx_url: b.deeplx_url.clone(),
         openai_base_url: b.openai_base_url.clone(),
         openai_api_key: b.openai_api_key.clone(),
         openai_model: b.openai_model.clone(),
+        ..Default::default()
     };
-    let Some(engine) = parse_engine(&engine_name, &bridge) else {
+    let Some(engine) = parse_engine_with_settings(&engine_name, &bridge, &tr_cfg) else {
         return translate_error(
             StatusCode::BAD_REQUEST,
             format!("未知引擎：{engine_name}（可选 offline / google / microsoft / deepl / deeplx / openai）"),
         );
     };
-    let strategy = match b.strategy.as_deref() {
-        None | Some("inline") => rumi_translate::docmt::BiStrategy::Inline,
-        Some("only") => rumi_translate::docmt::BiStrategy::Only,
-        Some("appendix") => rumi_translate::docmt::BiStrategy::Appendix,
-        Some("page") | Some("pagealt") => rumi_translate::docmt::BiStrategy::PageAlt,
-        Some(other) => {
-            return translate_error(
-                StatusCode::BAD_REQUEST,
-                format!("未知策略：{other}（可选 inline / only / appendix / page）"),
-            );
-        }
+    let Some(strategy) = parse_doc_strategy(b.strategy.as_deref()) else {
+        return translate_error(
+            StatusCode::BAD_REQUEST,
+            format!("未知策略：{}（可选 inline / only / appendix / page）", b.strategy.unwrap_or_default()),
+        );
     };
     let from = b.from.unwrap_or_else(|| "en".to_string());
     let to = b.to.unwrap_or_else(|| "zh".to_string());
     let polish = b.polish.unwrap_or(true);
-    let input = std::path::PathBuf::from(&b.input);
-    let output = std::path::PathBuf::from(&b.output);
+    let input = PathBuf::from(&b.input);
+    let output = PathBuf::from(&b.output);
+    let glossary = rumi_translate::glossary::Glossary::parse(&tr_cfg.glossary);
     let offline = engine_name == "offline";
     match tokio::task::spawn_blocking(move || {
         rumi_translate::docmt::translate_document(
@@ -418,9 +1046,10 @@ async fn api_translate_doc(body: Bytes) -> Response {
                 polish,
                 min_chars: 2,
                 use_cache: true,
-                glossary: rumi_translate::glossary::Glossary::default(),
-                // 扫描 PDF OCR 注入 server v1 不做（不装配 rumi-ocr）——扫描页 PDF 维持既有报错文案
-                ocr_engine: None,
+                glossary,
+                ocr_engine: Some(Arc::new(rumi_ocr::RumiOcrAdapter::new(
+                    rumi_ocr::OcrEngine::global(),
+                ))),
                 on_progress: None,
             },
         )
@@ -440,7 +1069,6 @@ async fn api_translate_doc(body: Bytes) -> Response {
         }))
         .into_response(),
         Ok(Err(msg)) => {
-            // 文件不存在/格式不支持等确定性错误 → 400；引擎类失败按在线/离线分 502/400
             let status = if msg.starts_with("文件不存在")
                 || msg.contains("不支持的输出格式")
                 || msg.contains("需要同格式输入")
@@ -457,11 +1085,126 @@ async fn api_translate_doc(body: Bytes) -> Response {
     }
 }
 
-/// `GET /api/translate/models`：内置模型清单（registry）+ 安装标志 + 导入包清单。
-/// installed/imported 都来自 `engine::shared().installed()`（manifest 记账口径）：
-/// key 命中 registry 的归 installed 标志，未命中的归 imported（用户导入的 Argos 包）。
-/// InstalledInfo 未实现 Serialize（不改 translate crate），server 侧手工组 JSON。
-async fn api_translate_models() -> Response {
+async fn api_translate_doc_upload(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+    #[derive(serde::Deserialize)]
+    struct UploadDocBody {
+        filename: String,
+        base64: String,
+        from: Option<String>,
+        to: Option<String>,
+        engine: Option<String>,
+        strategy: Option<String>,
+        polish: Option<bool>,
+    }
+    let b: UploadDocBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return translate_error(StatusCode::BAD_REQUEST, format!("请求体不是合法 JSON：{e}")),
+    };
+    let bytes = match pipeline::decode_base64_payload(&b.base64) {
+        Ok(v) => v,
+        Err(e) => return translate_error(StatusCode::BAD_REQUEST, e),
+    };
+    let tr_cfg = st.rec.backend().load_settings().translate;
+    let engine_name = b.engine.unwrap_or_else(|| "offline".to_string());
+    let Some(engine) = parse_engine_with_settings(&engine_name, &TranslateBody::default(), &tr_cfg)
+    else {
+        return translate_error(StatusCode::BAD_REQUEST, format!("未知引擎：{engine_name}"));
+    };
+    let Some(strategy) = parse_doc_strategy(b.strategy.as_deref()) else {
+        return translate_error(StatusCode::BAD_REQUEST, "未知策略（可选 inline / only / appendix / page）");
+    };
+    let ext = std::path::Path::new(&b.filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| s.chars().all(|c| c.is_ascii_alphanumeric()) && !s.is_empty())
+        .unwrap_or_else(|| "txt".to_string());
+    let stem = std::path::Path::new(&b.filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("doc");
+    let safe_stem: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let dl_name = format!("{}.bilingual.md", if safe_stem.is_empty() { "doc" } else { &safe_stem });
+    let from = b.from.unwrap_or_else(|| "auto".to_string());
+    let to = b.to.unwrap_or_else(|| "zh".to_string());
+    let polish = b.polish.unwrap_or(true);
+    let glossary = rumi_translate::glossary::Glossary::parse(&tr_cfg.glossary);
+    let offline = engine_name == "offline";
+
+    let res = tokio::task::spawn_blocking(move || {
+        let in_guard = pipeline::TempFileGuard::new("rumi-doc-in", &ext);
+        let out_guard = pipeline::TempFileGuard::new("rumi-doc-out", "md");
+        std::fs::write(in_guard.path(), &bytes).map_err(|e| format!("写临时文件失败：{e}"))?;
+        let stats = rumi_translate::docmt::translate_document(
+            in_guard.path(),
+            out_guard.path(),
+            &rumi_translate::docmt::DocTranslateOptions {
+                engine,
+                from,
+                to,
+                strategy,
+                polish,
+                min_chars: 2,
+                use_cache: true,
+                glossary,
+                ocr_engine: Some(Arc::new(rumi_ocr::RumiOcrAdapter::new(
+                    rumi_ocr::OcrEngine::global(),
+                ))),
+                on_progress: None,
+            },
+        )?;
+        let out_bytes = std::fs::read(out_guard.path()).map_err(|e| format!("读译文失败：{e}"))?;
+        Ok::<_, String>((out_bytes, stats))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((out_bytes, stats))) => {
+            let mut resp = (StatusCode::OK, out_bytes).into_response();
+            let h = resp.headers_mut();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/markdown; charset=utf-8"));
+            if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{dl_name}\"")) {
+                h.insert(header::CONTENT_DISPOSITION, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&stats.units.to_string()) {
+                h.insert("x-rumi-units", v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&(stats.elapsed_ms as u64).to_string()) {
+                h.insert("x-rumi-elapsed-ms", v);
+            }
+            resp
+        }
+        Ok(Err(msg)) => {
+            let status = if offline || msg.contains("不支持") || msg.contains("无可翻译") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            translate_error(status, msg)
+        }
+        Err(_) => translate_error(StatusCode::INTERNAL_SERVER_ERROR, "文档翻译线程意外退出"),
+    }
+}
+
+async fn api_translate_models(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
     let installed = tokio::task::spawn_blocking(|| rumi_translate::engine::shared().installed())
         .await
         .unwrap_or_default();
@@ -485,22 +1228,23 @@ async fn api_translate_models() -> Response {
     Json(json!({ "models": models, "imported": imported })).into_response()
 }
 
-/// `POST /api/translate/models/install` 请求体。
-#[derive(serde::Deserialize)]
-struct InstallBody {
-    key: String,
-}
-
-/// `POST /api/translate/models/install`：按 key 同步安装内置模型（进度不上报）。
-///
-/// 大文件（~70MB 起，分钟级）装完才返回——**客户端请自设超时**；
-/// 进度展示请走 UI（它有逐块回调），此端点面向脚本/无 UI 场景。
-async fn api_translate_models_install(body: Bytes) -> Response {
+async fn api_translate_models_install(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+    #[derive(serde::Deserialize)]
+    struct InstallBody {
+        key: String,
+    }
     let parsed: InstallBody = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => return translate_error(StatusCode::BAD_REQUEST, format!("请求体不是合法 JSON：{e}")),
     };
-    // by_key 给 &'static ModelSpec；install 接收模型根目录、内部自行 join(key)
     let Some(spec) = rumi_translate::registry::by_key(&parsed.key) else {
         return translate_error(
             StatusCode::BAD_REQUEST,
@@ -515,7 +1259,8 @@ async fn api_translate_models_install(body: Bytes) -> Response {
             ),
         );
     };
-    let mirrors = rumi_translate::download::Mirrors::default();
+    let tr_cfg = st.rec.backend().load_settings().translate;
+    let mirrors = mirrors_from_core_settings(&tr_cfg);
     let dir = rumi_translate::models_dir();
     match tokio::task::spawn_blocking(move || {
         rumi_translate::download::install(spec, &dir, &mirrors, &|_| {})
@@ -524,14 +1269,48 @@ async fn api_translate_models_install(body: Bytes) -> Response {
     {
         Ok(Ok(_)) => Json(json!({ "ok": true, "key": parsed.key })).into_response(),
         Ok(Err(msg)) => translate_error(StatusCode::BAD_GATEWAY, msg),
-        Err(e) => translate_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("安装任务失败：{e}"),
-        ),
+        Err(e) => translate_error(StatusCode::INTERNAL_SERVER_ERROR, format!("安装任务失败：{e}")),
     }
 }
 
-/// 服务配置；[`Default`] = 127.0.0.1:1224 + 默认配置路径 + `python3`。
+async fn api_translate_models_remove(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = check_auth(&st, &q, &headers) {
+        return resp;
+    }
+    #[derive(serde::Deserialize)]
+    struct RemoveBody {
+        key: String,
+    }
+    let parsed: RemoveBody = match serde_json::from_slice(&body) {
+        Ok(b) => b,
+        Err(e) => return translate_error(StatusCode::BAD_REQUEST, format!("请求体不是合法 JSON：{e}")),
+    };
+    if parsed.key.trim().is_empty()
+        || parsed.key.contains('/')
+        || parsed.key.contains('\\')
+        || parsed.key.contains("..")
+    {
+        return translate_error(StatusCode::BAD_REQUEST, "非法模型 key");
+    }
+    let key = parsed.key.clone();
+    let dir = rumi_translate::models_dir();
+    match tokio::task::spawn_blocking(move || {
+        let _ = rumi_translate::engine::shared().unload_key(&key);
+        rumi_translate::download::remove(&key, &dir)
+    })
+    .await
+    {
+        Ok(Ok(_)) => Json(json!({ "ok": true, "key": parsed.key })).into_response(),
+        Ok(Err(msg)) => translate_error(StatusCode::BAD_REQUEST, msg),
+        Err(e) => translate_error(StatusCode::INTERNAL_SERVER_ERROR, format!("删除任务失败：{e}")),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub host: IpAddr,
@@ -553,12 +1332,9 @@ impl Default for ServerConfig {
     }
 }
 
-/// 启动 HTTP 服务：绑定成功即返回 `(实际监听地址, 句柄)`。
-///
-/// `port = 0` 时由系统分配随机端口（测试用），实际端口见返回的 [`SocketAddr`]。
-/// 识别用的 runtime 即调用方当前 runtime（serve 必须 `.await` 在 tokio 上下文里）。
 pub async fn serve(cfg: ServerConfig) -> std::io::Result<(SocketAddr, ServerHandle)> {
     let rec = Arc::new(Recognizer::new(cfg.config_path, cfg.plugins_dir, cfg.python));
+    let rec_cleanup = rec.clone();
     let app = build_router(rec);
     let listener = tokio::net::TcpListener::bind(SocketAddr::new(cfg.host, cfg.port)).await?;
     let addr = listener.local_addr()?;
@@ -569,31 +1345,29 @@ pub async fn serve(cfg: ServerConfig) -> std::io::Result<(SocketAddr, ServerHand
                 let _ = rx.await;
             })
             .await;
+        // BlockingPluginProcess 内部持有 tokio runtime，必须在阻塞线程上 drop。
+        let _ = tokio::task::spawn_blocking(move || rec_cleanup.backend().drop_plugin_worker()).await;
     });
     Ok((addr, ServerHandle { shutdown: Some(tx), join }))
 }
 
-/// 服务句柄：shutdown 信号 + 任务 join。
 pub struct ServerHandle {
     shutdown: Option<oneshot::Sender<()>>,
     join: JoinHandle<()>,
 }
 
 impl ServerHandle {
-    /// 发送优雅关闭信号（不等待退出）。
     pub fn signal_shutdown(&mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
     }
 
-    /// 发送并等待服务任务结束。
     pub async fn shutdown(mut self) {
         self.signal_shutdown();
         let _ = self.join.await;
     }
 
-    /// 发送关闭信号并取回底层任务句柄（想自行 await 时用）。
     pub fn into_join(mut self) -> JoinHandle<()> {
         self.signal_shutdown();
         self.join

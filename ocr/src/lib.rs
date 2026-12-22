@@ -22,7 +22,7 @@ use oar_ocr::domain::structure::StructureResult;
 use oar_ocr::prelude::*;
 use oar_ocr::processors::BoundingBox;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub mod postprocess;
@@ -176,6 +176,7 @@ impl OcrEngine {
     fn lock_engine(&self) -> Result<MutexGuard<'_, Option<OAROCR>>, OcrError> {
         let mut guard = self.inner.lock().map_err(|_| OcrError::Poisoned)?;
         if guard.is_none() {
+            ensure_ort_loaded()?;
             // 探针同款：pp-ocrv6 small（~/.oar 缓存对应的就是 small 三件套）
             *guard = Some(OAROCRBuilder::pp_ocrv6(PpOcrV6Size::Small).build()?);
         }
@@ -209,6 +210,7 @@ impl OcrEngine {
     fn lock_structured(&self) -> Result<MutexGuard<'_, Option<OARStructure>>, OcrError> {
         let mut guard = self.structured.lock().map_err(|_| OcrError::Poisoned)?;
         if guard.is_none() {
+            ensure_ort_loaded()?;
             // 最小结构化管线：版面 + 文字 + 公式，不带表格四件套
             // （pp_structurev3() 预置的表格模型合计 500+ MiB，本场景用不上）。
             // 模型名都是 auto-download 注册表条目（ModelScope → ~/.oar）。
@@ -231,6 +233,134 @@ impl OcrEngine {
         }
         Ok(guard)
     }
+}
+
+/// 按优先级生成 ONNX Runtime 动态库候选路径（不访问文件系统，便于单测）。
+///
+/// 顺序：
+/// 1. `ORT_DYLIB_PATH` 环境变量（非空）
+/// 2. 可执行文件所在目录及其 `lib/`（含 macOS 版本化 dylib 扫描）
+/// 3. Unix 开发/系统兜底路径（`$HOME/.cache/rumi-ort/`、`/opt/onnxruntime/lib/`）
+/// 4. 裸库名（交由操作系统动态加载器搜索）
+pub(crate) fn ort_candidate_paths(
+    env_override: Option<&str>,
+    exe_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(p) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(PathBuf::from(p));
+    }
+
+    if let Some(dir) = exe_dir {
+        #[cfg(target_os = "windows")]
+        {
+            out.push(dir.join("onnxruntime.dll"));
+            out.push(dir.join("lib").join("onnxruntime.dll"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let lib_dir = dir.join("lib");
+            out.push(lib_dir.join("libonnxruntime.1.22.1.dylib"));
+            if let Ok(rd) = std::fs::read_dir(&lib_dir) {
+                let mut versioned: Vec<PathBuf> = rd
+                    .filter_map(Result::ok)
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("libonnxruntime") && n.ends_with(".dylib"))
+                    })
+                    .collect();
+                versioned.sort();
+                for p in versioned {
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+            out.push(lib_dir.join("libonnxruntime.dylib"));
+            out.push(dir.join("libonnxruntime.dylib"));
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let lib_dir = dir.join("lib");
+            out.push(lib_dir.join("libonnxruntime.so.1"));
+            out.push(lib_dir.join("libonnxruntime.so"));
+            out.push(dir.join("libonnxruntime.so.1"));
+            out.push(dir.join("libonnxruntime.so"));
+            out.push(dir.join("..").join("lib").join("libonnxruntime.so"));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "macos")]
+        let names: &[&str] = &["libonnxruntime.1.22.1.dylib", "libonnxruntime.dylib"];
+        #[cfg(not(target_os = "macos"))]
+        let names: &[&str] = &["libonnxruntime.so.1", "libonnxruntime.so"];
+
+        if let Some(home) = home_dir {
+            for name in names {
+                out.push(home.join(".cache").join("rumi-ort").join(name));
+            }
+        }
+        for name in names {
+            out.push(PathBuf::from("/opt/onnxruntime/lib").join(name));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = home_dir;
+
+    #[cfg(target_os = "windows")]
+    out.push(PathBuf::from("onnxruntime.dll"));
+    #[cfg(target_os = "macos")]
+    out.push(PathBuf::from("libonnxruntime.dylib"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        out.push(PathBuf::from("libonnxruntime.so.1"));
+        out.push(PathBuf::from("libonnxruntime.so"));
+    }
+
+    out
+}
+
+/// 运行时加载 ONNX Runtime 动态库（`ort` `load-dynamic` 模式，幂等）。
+///
+/// 刻意**不**调用 `.commit()`，保留 `oar-ocr-core::initialize_ort_environment()`
+/// 对 `LogLevel::Error` 默认环境配置的所有权。
+pub fn ensure_ort_loaded() -> Result<(), OcrError> {
+    static LOADED: OnceLock<Result<(), String>> = OnceLock::new();
+    let res = LOADED.get_or_init(|| {
+        let env_override = std::env::var("ORT_DYLIB_PATH").ok();
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let candidates = ort_candidate_paths(
+            env_override.as_deref(),
+            exe_dir.as_deref(),
+            home_dir.as_deref(),
+        );
+
+        let mut last_err = String::new();
+        for cand in &candidates {
+            let is_bare = cand.components().count() == 1;
+            if !is_bare && !cand.exists() {
+                continue;
+            }
+            match ort::init_from(cand) {
+                Ok(_builder) => return Ok(()),
+                Err(e) => {
+                    last_err = format!("{} ({e})", cand.display());
+                }
+            }
+        }
+        Err(format!(
+            "未能动态加载 ONNX Runtime（可设 ORT_DYLIB_PATH 或把动态库放在可执行文件旁 lib/）：{last_err}"
+        ))
+    });
+    res.clone().map_err(OcrError::Oar)
 }
 
 /// [`StructureResult`] → 行列表（[`OcrEngine::recognize_structured`] 的纯转换层）。
@@ -675,5 +805,23 @@ mod tests {
         let p = postprocess(&lines, Layout::NaturalPara, &PostRules::default());
         eprintln!("NaturalPara {} 段: {:?}", p.groups.len(), p.texts);
         assert_eq!(p.groups.len(), 2, "两段文字应恰好分两段（旧中心距 bug 会逐行成段）");
+    }
+
+    #[test]
+    fn ort_candidate_paths_prioritizes_env_and_exe_dir() {
+        let cands = ort_candidate_paths(
+            Some("/custom/libonnxruntime.so"),
+            Some(Path::new("/app/bin")),
+            Some(Path::new("/home/u")),
+        );
+        assert_eq!(cands[0], PathBuf::from("/custom/libonnxruntime.so"));
+        assert!(
+            cands.iter().skip(1).any(|p| p.starts_with("/app/bin")),
+            "应包含 exe 目录候选：{cands:?}"
+        );
+        assert!(
+            cands.last().is_some_and(|p| p.components().count() == 1),
+            "末尾应保留裸库名兜底：{cands:?}"
+        );
     }
 }

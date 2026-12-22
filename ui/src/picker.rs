@@ -1,288 +1,358 @@
-//! picker —— M 波选择器 UI 组件。
+//! picker —— 内置冻结帧选择器（独立全屏无边框窗口）与 xcap 窗口列表对话框。
 //!
-//! ## FrozenPicker（内置冻结帧选择器）
-//!
-//! 主管裁决的形态：**主窗口临时全屏方案**（规避 dioxus 多窗口 API 风险）。
-//! 流程在 [`crate::ocr_flow::capture_region_builtin`]：抓全屏帧（抓帧前隐藏主窗，
-//! 冻结帧不含自己）→ 主窗转全屏 → App 检测 `ctx.picker` 非空后**整页切换**为
-//! 本组件（侧栏/标题栏/内容全部不渲染，等价"盖住一切"的专属遮罩）→ 拖选矩形
-//! → 松手裁剪进识别管线 / ESC 取消。
-//!
-//! 交互骨架复用识别页预览划选（main.rs 注释的事件选型）：wrapper 上
-//! mousedown/move/up + `MouseData::element_coordinates()`（相对 stage 元素，
-//! img 设 pointer-events:none 后恒为 stage 坐标）+ `onmounted` 采集显示尺寸。
-//! stage 铺满全屏窗口、img `object-fit:fill`——全屏窗口与抓帧屏幕同屏同比例，
-//! fill 即 1:1；即便多屏比例不符，fill 的线性映射仍保证裁剪坐标正确。
-//!
-//! 主题：顶栏文字 --fg/--panel、框线 --primary，深浅共用一套选择器样式。
-//!
-//! ## WindowPickerModal（窗口选择列表面）
-//!
-//! xcap 平台（X11/Win/mac，caps.window_list=true）"活动窗口"按钮的替代路径：
-//! list_windows 枚举 → 点击行 → window_by_id 抓帧 → 识别。Wayland 后端
-//! caps 全 false 时按钮隐藏、本组件不出现（安全模型，如实上报）。
+//! 迁移到 CPUI 0.4.3 后：
+//! - Wayland 下无法 `hide_window()`，因此进入冻结帧选区时先关闭 `Window::MAIN`、
+//!   抓全屏帧后打开独立全屏无边框 `picker_window()`；取消或完成时关闭该窗口并
+//!   重新打开 `Window::MAIN`（全部业务状态保存在 `RumiApp` 中，不丢失）；
+//! - 使用 `Ui::custom_area` + `Frame::pixels_scaled` 直接绘制内存 RGBA 帧，
+//!   无 PNG/base64 往返，拖选坐标同步取自 `ui.pointer()` + `resp.rect()`。
 
-use dioxus::html::{input_data::MouseButton, Key};
-use dioxus::prelude::*;
-use rumi_capture::{Capturer, WindowInfo};
+use cpui::{Appearance, Color, Frame as PaintFrame, Key, Options, Rect, Sizing, Theme, Ui, Window};
+use rumi_capture::{Capturer, Frame, WindowInfo};
 
+use crate::bus::{AppMsg, UiBus};
 use crate::i18n;
-use crate::ocr_flow::{self, CaptureCtx};
+use crate::ocr_flow;
 
-/// 冻结帧选择器（全屏态专属组件；App 在 `ctx.picker` 非空时整页渲染它）。
-#[component]
-pub fn FrozenPicker(ctx: CaptureCtx, url: String) -> Element {
-    // drag/stage_px 的外层绑定不直接 set（闭包内重绑后用），cur/stage_mounted 直接 set
-    let drag = use_signal(|| Option::<(f64, f64)>::None);
-    let mut cur = use_signal(|| (0.0f64, 0.0f64));
-    // stage 显示尺寸（= 全屏窗口客户区 CSS px）；onmounted 初采 + mousedown 重采
-    let stage_px = use_signal(|| (0.0f64, 0.0f64));
-    let mut stage_mounted = use_signal(|| Option::<MountedEvent>::None);
+pub const TAG_PICKER: u32 = 2;
 
-    let drag_v = drag();
-    let cur_v = cur();
-    let sel_rect: Option<(f64, f64, f64, f64)> = drag_v.map(|(x0, y0)| {
-        let (x1, y1) = cur_v;
-        (x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
-    });
-    // 顶栏实时尺寸：选区显示尺寸 × (自然/显示) 比例 = OCR 实际拿到的像素
-    let stage_v = stage_px();
-    let frame_dims = ocr_flow::picker_frame_dims();
-    let size_label = match (sel_rect, frame_dims, stage_v) {
-        (Some((_, _, rw, rh)), Some((nw, nh)), (sw, sh)) if sw >= 1.0 && sh >= 1.0 => {
-            format!("{} × {}", (rw * nw as f64 / sw).round() as u32, (rh * nh as f64 / sh).round() as u32)
+/// 冻结帧全屏选择窗口标识
+pub fn picker_window() -> Window {
+    Window::named("picker")
+}
+
+/// 冻结帧全屏选择窗口选项
+pub fn picker_window_options(appearance: Appearance, themes: (Theme, Theme)) -> Options {
+    Options::new("Rumi OCR Picker")
+        .app_id(crate::tray::APP_ID)
+        .fullscreen(true)
+        .decorations(false)
+        .appearance(appearance)
+        .themes(themes.0, themes.1)
+        .icon(crate::icon::window_bitmap())
+}
+
+/// 将自然尺寸 `(nat_w, nat_h)` 等比缩放居中放入 `container`（防截图拉伸失真）。
+pub fn fit_rect(container: Rect, nat_w: u32, nat_h: u32) -> Rect {
+    if nat_w == 0 || nat_h == 0 || container.w < 1.0 || container.h < 1.0 {
+        return Rect::new(container.x, container.y, 0.0, 0.0);
+    }
+    let sx = container.w / nat_w as f32;
+    let sy = container.h / nat_h as f32;
+    let s = sx.min(sy);
+    let w = nat_w as f32 * s;
+    let h = nat_h as f32 * s;
+    Rect::new(
+        container.x + (container.w - w) * 0.5,
+        container.y + (container.h - h) * 0.5,
+        w,
+        h,
+    )
+}
+
+/// 绘制矩形边框（4 条 `frame.rect`，避免跨版本依赖 `StrokeStyle` 细节）。
+pub fn draw_rect_border(frame: &mut PaintFrame<'_>, r: Rect, thickness: f32, color: Color) {
+    let t = thickness.max(1.0);
+    frame.rect(Rect::new(r.x, r.y, r.w, t), color);
+    frame.rect(Rect::new(r.x, (r.bottom() - t).max(r.y), r.w, t), color);
+    frame.rect(Rect::new(r.x, r.y, t, r.h), color);
+    frame.rect(Rect::new((r.right() - t).max(r.x), r.y, t, r.h), color);
+}
+
+/// 选择器单帧交互结果
+pub enum PickerAction {
+    None,
+    Cancel,
+    Commit(Frame),
+}
+
+/// 冻结帧选择器状态
+#[derive(Default)]
+pub struct PickerState {
+    pub frame: Option<Frame>,
+    pub drag_start: Option<(f32, f32)>,
+    pub drag_cur: (f32, f32),
+    pub canvas_rev: u64,
+    pub last_img_rect: Rect,
+}
+
+impl PickerState {
+    pub fn reset(&mut self, frame: Option<Frame>) {
+        self.frame = frame;
+        self.drag_start = None;
+        self.drag_cur = (0.0, 0.0);
+        self.last_img_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
+        self.bump();
+    }
+
+    pub fn bump(&mut self) {
+        self.canvas_rev = self.canvas_rev.wrapping_add(1);
+    }
+
+    fn size_label(&self) -> String {
+        let Some(f) = &self.frame else {
+            return String::new();
+        };
+        let Some(start) = self.drag_start else {
+            return String::new();
+        };
+        let r = self.last_img_rect;
+        if r.w < 1.0 || r.h < 1.0 {
+            return String::new();
         }
-        _ => String::new(),
-    };
-
-    rsx! {
-        div {
-            class: "frozen-stage",
-            tabindex: "0",
-            // 挂载即抢焦点：ESC 键随时可退出选择态
-            onmounted: move |e: MountedEvent| async move {
-                stage_mounted.set(Some(e.clone()));
-                let _ = e.set_focus(true).await;
-            },
-            onkeydown: move |ev: KeyboardEvent| {
-                if ev.is_composing() { return; }
-                if ev.key() == Key::Escape {
-                    ocr_flow::cancel_builtin_picker(ctx);
-                }
-            },
-            // 拖选骨架与识别页划选同构：mousedown 重采显示尺寸后开始，move 钳制，up/出界提交
-            onmousedown: move |e: MouseEvent| {
-                if e.trigger_button() != Some(MouseButton::Primary) {
-                    return;
-                }
-                let p = e.element_coordinates();
-                let mounted = stage_mounted();
-                let mut stage_px = stage_px;
-                let mut drag = drag;
-                let mut cur = cur;
-                spawn(async move {
-                    let mut usable = false;
-                    if let Some(m) = mounted {
-                        if let Ok(r) = m.get_client_rect().await {
-                            let (w, h) = (r.size.width, r.size.height);
-                            stage_px.set((w, h));
-                            usable = w >= 1.0;
-                        }
-                    }
-                    if usable {
-                        drag.set(Some((p.x, p.y)));
-                        cur.set((p.x, p.y));
-                    }
-                });
-            },
-            onmousemove: move |e: MouseEvent| {
-                if drag().is_none() { return; }
-                let p = e.element_coordinates();
-                let (w, h) = stage_px();
-                cur.set((p.x.clamp(0.0, w), p.y.clamp(0.0, h)));
-            },
-            onmouseup: move |_| commit_frozen_selection(drag, cur, stage_px, ctx),
-            onmouseleave: move |_| {
-                // 拖出窗口：钳到边缘并提交（无指针捕获时的兜底）
-                if drag().is_some() {
-                    let (w, h) = stage_px();
-                    let (x, y) = cur();
-                    cur.set((x.clamp(0.0, w), y.clamp(0.0, h)));
-                    commit_frozen_selection(drag, cur, stage_px, ctx);
-                }
-            },
-            img { src: "{url}" }
-            if let Some((rx, ry, rw, rh)) = sel_rect {
-                div {
-                    class: "sel-rect",
-                    style: "left: {rx}px; top: {ry}px; width: {rw}px; height: {rh}px;",
-                }
-            }
-            div { class: "frozen-topbar",
-                span { "{i18n::tt(i18n::k::PICKER_HINT)}" }
-                if !size_label.is_empty() {
-                    span { class: "frozen-dim", "{size_label}" }
-                }
-            }
-        }
+        let rw = (self.drag_cur.0 - start.0).abs();
+        let rh = (self.drag_cur.1 - start.1).abs();
+        format!(
+            "{} × {}",
+            (rw * f.width as f32 / r.w).round() as u32,
+            (rh * f.height as f32 / r.h).round() as u32
+        )
     }
 }
 
-/// 拖选提交：清框 → 裁剪/识别尾段在 [`ocr_flow::finish_builtin_region`]（busy
-/// 与取消语义都在那边统一处理；选区过小按取消处理，不识别不报错）。
-///
-/// 必须用 `spawn_forever`（根作用域）：任务执行到一半 `picker.set(None)` 会把
-/// 本组件（FrozenPicker）卸载，普通 `spawn` 挂在组件作用域上会被连带取消，
-/// 识别尾段就此中断——这正是 dioxus-core spawn 文档里写的卸载清理语义。
-fn commit_frozen_selection(
-    mut drag: Signal<Option<(f64, f64)>>,
-    cur: Signal<(f64, f64)>,
-    stage_px: Signal<(f64, f64)>,
-    ctx: CaptureCtx,
-) {
-    let Some((x0, y0)) = drag() else {
-        return;
-    };
-    let (x1, y1) = cur();
-    drag.set(None);
-    let disp = stage_px();
-    dioxus::core::spawn_forever(async move {
-        ocr_flow::finish_builtin_region(ctx, (x0, y0, x1, y1), disp).await;
-    });
-}
-
-/// 窗口选择列表（M 波任务 3）：xcap 平台"活动窗口"的替代路径。
-/// `loading` = 枚举中；`on_pick` = 选中回调（MainTab 里抓帧识别）。
-#[component]
-pub fn WindowPickerModal(
-    mut open: Signal<bool>,
-    windows: Vec<WindowInfo>,
-    loading: bool,
-    on_pick: Callback<WindowInfo>,
-) -> Element {
-    let close_word = "✕";
-    rsx! {
-        div {
-            class: "modal-backdrop",
-            // 点遮罩空白处关闭；卡片内点击不冒泡
-            onmousedown: move |_| open.set(false),
-            tabindex: "0",
-            onmounted: move |e: MountedEvent| async move {
-                let _ = e.set_focus(true).await;
-            },
-            onkeydown: move |ev: KeyboardEvent| {
-                if ev.key() == Key::Escape {
-                    open.set(false);
-                }
-            },
-            div {
-                class: "modal-card",
-                onmousedown: move |e: MouseEvent| e.stop_propagation(),
-                div { class: "modal-head",
-                    span { "{i18n::tt(i18n::k::WINPICK_TITLE)}" }
-                    button {
-                        class: "btn-sm",
-                        title: "{i18n::tt(i18n::k::PICKER_CANCEL)}",
-                        onclick: move |_| open.set(false),
-                        "{close_word}"
-                    }
-                }
-                if loading {
-                    div { class: "hint", style: "padding: 14px;", "{i18n::tt(i18n::k::STA_PROBING)}" }
-                } else if windows.is_empty() {
-                    div { class: "hint", style: "padding: 14px;", "{i18n::tt(i18n::k::WINPICK_EMPTY)}" }
-                } else {
-                    div { class: "win-list",
-                        for w in windows {
-                            button {
-                                class: "win-row",
-                                key: "{w.id}",
-                                title: "{w.title}",
-                                onclick: move |_| on_pick.call(w.clone()),
-                                span { class: "win-title", "{w.title}" }
-                                span { class: "win-sub", "id {w.id}" }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+/// 绘制全屏冻结帧选择器 UI（在 `picker_window()` 中调用）。
+pub fn draw_picker_ui(ui: &mut Ui<'_>, state: &mut PickerState) -> PickerAction {
+    if ui.key_pressed(Key::Escape) {
+        return PickerAction::Cancel;
     }
-}
 
-/// MainTab 的窗口选择状态束：按钮点击 → 打开模态 + 枚举；选中 → 抓帧识别。
-/// 识别尾段与捕获按钮同管线（busy/状态行/历史全部统一）。
-#[derive(Clone, Copy)]
-pub struct WindowPicker {
-    pub open: Signal<bool>,
-    pub list: Signal<Vec<WindowInfo>>,
-    pub loading: Signal<bool>,
-}
+    let mut cancel_clicked = false;
+    let size_label = state.size_label();
+    let mut action = PickerAction::None;
 
-impl WindowPicker {
-    /// 打开模态并枚举窗口（Wayland 后端会枚举失败 → 关模态 + 状态行报错；
-    /// 正常情况下按钮已被 caps 隐藏，这里只是兜底）。
-    pub fn open(mut self, mut status: Signal<String>) {
-        self.open.set(true);
-        self.loading.set(true);
-        self.list.set(Vec::new());
-        // spawn_forever：枚举结果要可靠落盘到信号（模态自身/宿主页都可能已卸载）
-        dioxus::core::spawn_forever(async move {
-            let r = match Capturer::shared().await {
-                Ok(c) => c.list_windows().await,
-                Err(e) => Err(e),
-            };
-            match r {
-                Ok(v) => {
-                    self.list.set(v);
-                    self.loading.set(false);
-                }
-                Err(e) => {
-                    self.open.set(false);
-                    self.loading.set(false);
-                    status.set(i18n::fill(i18n::tt(i18n::k::WINPICK_LOAD_FAIL), e));
-                }
+    ui.column().fill().children(|ui| {
+        ui.row().w_fill().p(10).gap(12).bg_surface().children(|ui| {
+            ui.text(i18n::tt(i18n::k::PICKER_HINT)).font_semibold();
+            if !size_label.is_empty() {
+                ui.text(&size_label).muted();
+            }
+            ui.spacer();
+            if ui.button(i18n::tt(i18n::k::PICKER_CANCEL)).small().clicked() {
+                cancel_clicked = true;
             }
         });
-    }
-}
 
-/// 窗口选择器选中 → 抓帧 → 识别（与捕获按钮同尾段；busy/状态行统一）。
-/// 本机 Wayland 无法真实走通（caps 隐藏按钮），编译级交付 + 真机阶段验收。
-pub fn capture_window(ctx: CaptureCtx, w: WindowInfo) {
-    let CaptureCtx { mut status, mut busy, .. } = ctx;
-    if busy() {
-        return;
-    }
-    busy.set(true);
-    let label = i18n::fill(i18n::tt(i18n::k::WIN_LABEL_TPL), &w.title);
-    status.set(i18n::fill(i18n::tt(i18n::k::STA_CAPTURING), &label));
-    let id = w.id;
-    // spawn_forever：点选后模态立即关闭（宿主组件可能一并切换/卸载），
-    // 挂在组件作用域的普通 spawn 会被取消，识别尾段中断
-    dioxus::core::spawn_forever(async move {
-        let r = match Capturer::shared().await {
-            Ok(c) => c.window_by_id(id).await,
-            Err(e) => Err(e),
-        };
-        match r {
-            Ok(frame) => match ocr_flow::frame_to_data_url(&frame) {
-                Ok(url) => {
-                    status.set(i18n::filln(
-                        i18n::tt(i18n::k::STA_CAP_OK),
-                        &[&label, &frame.width, &frame.height],
-                    ));
-                    ocr_flow::recognize_captured(ctx, frame, url, label).await;
+        let resp = ui
+            .custom_area(TAG_PICKER, Sizing::FILL, Sizing::FILL)
+            .revision(state.canvas_rev)
+            .track_pointer()
+            .opaque()
+            .response();
+
+        let area_rect = resp.rect();
+        if let Some((nat_w, nat_h)) = state.frame.as_ref().map(|f| (f.width, f.height)) {
+            let img_rect = fit_rect(area_rect, nat_w, nat_h);
+            if img_rect.w >= 1.0 && img_rect.h >= 1.0 {
+                state.last_img_rect = img_rect;
+                let local_ptr = ui.pointer().map(|(px, py)| {
+                    (
+                        (px - img_rect.x).clamp(0.0, img_rect.w),
+                        (py - img_rect.y).clamp(0.0, img_rect.h),
+                    )
+                });
+                if resp.pressed() {
+                    if let Some(p) = local_ptr {
+                        if state.drag_start.is_none() {
+                            state.drag_start = Some(p);
+                            state.drag_cur = p;
+                            state.bump();
+                        } else if (state.drag_cur.0 - p.0).abs() > 0.5
+                            || (state.drag_cur.1 - p.1).abs() > 0.5
+                        {
+                            state.drag_cur = p;
+                            state.bump();
+                        }
+                    }
                 }
-                Err(e) => {
-                    status.set(format!("{}{e}", i18n::tt(i18n::k::ERR_MARK)));
-                    busy.set(false);
+                if resp.released() {
+                    if let Some(start) = state.drag_start.take() {
+                        let end = local_ptr.unwrap_or(state.drag_cur);
+                        state.drag_cur = end;
+                        let rect = (start.0 as f64, start.1 as f64, end.0 as f64, end.1 as f64);
+                        let disp = (img_rect.w as f64, img_rect.h as f64);
+                        action = match state
+                            .frame
+                            .as_ref()
+                            .and_then(|f| ocr_flow::crop_frame_region(f, disp, rect))
+                        {
+                            Some(cropped) => PickerAction::Commit(cropped),
+                            None => PickerAction::Cancel,
+                        };
+                        state.bump();
+                    }
                 }
-            },
-            Err(e) => {
-                status.set(i18n::filln(i18n::tt(i18n::k::STA_CAP_FAIL), &[&label, &e]));
-                busy.set(false);
             }
         }
     });
+
+    if cancel_clicked {
+        PickerAction::Cancel
+    } else {
+        action
+    }
+}
+
+/// 在 `App::paint` 中绘制冻结帧与实时拖选框。
+pub fn paint_picker(state: &PickerState, frame: &mut PaintFrame<'_>, rect: Rect) {
+    frame.within(rect, |frame| {
+        frame.rect(rect, Color::hex(0x0f1322));
+        let Some(img) = &state.frame else {
+            return;
+        };
+        let img_rect = fit_rect(rect, img.width, img.height);
+        if img_rect.w < 1.0 || img_rect.h < 1.0 {
+            return;
+        }
+        frame.pixels_scaled(img_rect, img.width, img.height, &img.rgba, img_rect);
+
+        if let Some(start) = state.drag_start {
+            let sx = img_rect.x + start.0.min(state.drag_cur.0);
+            let sy = img_rect.y + start.1.min(state.drag_cur.1);
+            let sw = (state.drag_cur.0 - start.0).abs();
+            let sh = (state.drag_cur.1 - start.1).abs();
+            let sel = Rect::new(sx, sy, sw, sh);
+
+            // 四周半透明遮罩突出选区
+            let shade = Color::hex(0x000000).alpha(0.35);
+            if sel.y > img_rect.y {
+                frame.rect(
+                    Rect::new(img_rect.x, img_rect.y, img_rect.w, sel.y - img_rect.y),
+                    shade,
+                );
+            }
+            if img_rect.bottom() > sel.bottom() {
+                frame.rect(
+                    Rect::new(
+                        img_rect.x,
+                        sel.bottom(),
+                        img_rect.w,
+                        img_rect.bottom() - sel.bottom(),
+                    ),
+                    shade,
+                );
+            }
+            if sel.x > img_rect.x && sel.h > 0.0 {
+                frame.rect(Rect::new(img_rect.x, sel.y, sel.x - img_rect.x, sel.h), shade);
+            }
+            if img_rect.right() > sel.right() && sel.h > 0.0 {
+                frame.rect(
+                    Rect::new(sel.right(), sel.y, img_rect.right() - sel.right(), sel.h),
+                    shade,
+                );
+            }
+
+            if sel.w > 0.5 && sel.h > 0.5 {
+                frame.rect(sel, Color::hex(0x3f5be0).alpha(0.14));
+                draw_rect_border(frame, sel, 2.0, Color::hex(0x5b7bfa));
+            }
+        }
+    });
+}
+
+// ── xcap 窗口列表选择对话框 ──────────────────────────────────────────────────
+
+#[derive(Default)]
+pub struct WindowPickerState {
+    pub open: bool,
+    pub loading: bool,
+    pub windows: Vec<WindowInfo>,
+}
+
+/// 枚举窗口列表（xcap 平台；Wayland 后端正常情况下按钮已被 caps 隐藏）。
+pub fn spawn_list_windows(bus: UiBus) {
+    bus.spawn(|bus| {
+        let res = futures::executor::block_on(async {
+            let c = Capturer::shared().await?;
+            c.list_windows().await
+        })
+        .map_err(|e| e.to_string());
+        bus.send(AppMsg::WindowsListed(res));
+    });
+}
+
+/// 抓取指定窗口帧并走统一 OCR 识别管线。
+pub fn spawn_capture_window(bus: UiBus, w: WindowInfo) {
+    let id = w.id;
+    let label = i18n::fill(i18n::tt(i18n::k::WIN_LABEL_TPL), &w.title);
+    bus.spawn(move |bus| {
+        let res = futures::executor::block_on(async {
+            let c = Capturer::shared().await?;
+            c.window_by_id(id).await
+        });
+        match res {
+            Ok(frame) => bus.send(AppMsg::FrameCaptured { frame, label }),
+            Err(e) => bus.send(AppMsg::CaptureFailed(i18n::filln(
+                i18n::tt(i18n::k::STA_CAP_FAIL),
+                &[&label, &e],
+            ))),
+        }
+    });
+}
+
+/// 绘制窗口列表选择对话框（使用 `ui.dialog("win-picker")`）。
+pub fn draw_window_picker_dialog(
+    ui: &mut Ui<'_>,
+    state: &mut WindowPickerState,
+    bus: &UiBus,
+    busy: &mut bool,
+    status: &mut String,
+) {
+    if !state.open {
+        return;
+    }
+    let mut picked: Option<WindowInfo> = None;
+    let mut close_now = false;
+
+    ui.dialog("win-picker")
+        .title(i18n::tt(i18n::k::WINPICK_TITLE))
+        .children(|ui| {
+            if state.loading {
+                ui.text(i18n::tt(i18n::k::STA_PROBING)).muted();
+            } else if state.windows.is_empty() {
+                ui.text(i18n::tt(i18n::k::WINPICK_EMPTY)).muted();
+            } else {
+                ui.scroll().h(320).w(460).children(|ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        for w in &state.windows {
+                            ui.key(w.id, |ui| {
+                                if ui
+                                    .button(format!("{}  (id {})", w.title, w.id))
+                                    .w_fill()
+                                    .ghost()
+                                    .clicked()
+                                {
+                                    picked = Some(w.clone());
+                                }
+                            });
+                        }
+                    });
+                });
+            }
+            ui.row().w_fill().justify_end().children(|ui| {
+                if ui.button(i18n::tt(i18n::k::PICKER_CANCEL)).small().clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if ui.dialog_dismissed("win-picker") {
+        state.open = false;
+        state.loading = false;
+    }
+    if close_now {
+        state.open = false;
+        state.loading = false;
+        ui.close_dialog("win-picker");
+    }
+    if let Some(w) = picked {
+        state.open = false;
+        state.loading = false;
+        ui.close_dialog("win-picker");
+        if !*busy {
+            *busy = true;
+            let label = i18n::fill(i18n::tt(i18n::k::WIN_LABEL_TPL), &w.title);
+            *status = i18n::fill(i18n::tt(i18n::k::STA_CAPTURING), &label);
+            spawn_capture_window(bus.clone(), w);
+        }
+    }
 }

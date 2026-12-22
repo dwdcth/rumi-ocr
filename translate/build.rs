@@ -11,7 +11,10 @@
 //! config.toml 保留作双保险（链接器对重复参数幂等）。仅 Linux（GNU/LLD 支持）。
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+    println!("cargo:rerun-if-env-changed=RUMI_SKIP_EXCLUDE_LIBS");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && std::env::var_os("RUMI_SKIP_EXCLUDE_LIBS").is_none()
+    {
         println!("cargo:rustc-link-arg=-Wl,--exclude-libs,ALL");
     }
 }

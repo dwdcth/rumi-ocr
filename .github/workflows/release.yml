@@ -17,25 +17,25 @@
 #                                  Debian trixie 新世界 sysroot，deps release 提供
 #                                  预编译 libctranslate2.a）；最后仅用 QEMU 容器跑
 #                                  check-linux-package.sh 与冒烟执行验包（冷编 2h+→~10m）。
-#   注：macOS x64/arm64 各自原生构建不做 lipo 合并（ct2rs build.rs 用宿主架构宏定
-#   CMAKE_OSX_ARCHITECTURES，交叉必错架构）。
+#   注：macOS x64/arm64 各自原生构建不做 lipo 合并；本地无 CI 额度时可使用
+#   scripts/cross-release-local.sh 在单一 Linux 宿主完成全 6 架构交叉编译。
 #
-# onnxruntime 策略（全平台一致）：ort-sys 走 pkg-config 动态链（防双
-# protobuf 互劫持，因果见 server/Cargo.toml ort-sys 注释）。源用 NuGet
-# 官方包 Microsoft.ML.OnnxRuntime（主包内嵌全 RID 的 runtimes/<rid>/
-# native/，本质是 zip）——微软官方 GitHub 仓库 2026-11-17 起整体 404，
-# release 资产全灭，但 PyPI/NuGet 分发未受影响。Windows 加装
-# pkgconfiglite 供 ort-sys 的 pkg-config 探测。
+# UI 与 onnxruntime 策略（全平台一致）：
+# - 桌面端已迁移至 CPUI（纯 CPU 渲染，零 WebKitGTK / GTK3 / libxdo 依赖）。
+# - ONNX Runtime 改走 ort load-dynamic 运行时加载（不再通过 ort-sys pkg-config
+#   静态/动态链入，避免多二进制工作区各嵌一份 100MB 静态库与 protobuf 互劫持）。
+#   源仍用 NuGet 官方包 Microsoft.ML.OnnxRuntime（主包内嵌全 RID 的 runtimes/<rid>/
+#   native/，本质是 zip），仅解出动态库随分发包携带。
 #
-# 动态库随分发包走 + 各平台按链接器语义落位：
+# 动态库随分发包走 + 各平台按加载器语义落位：
 # - Windows：onnxruntime.dll 与 exe 同目录（加载器自动找）。
-# - Linux：包内 lib/ 放 libonnxruntime.so (+ SONAME 符号链接 .so.1) 与
-#   libxdo.so.*；二进制链接期写入 DT_RPATH=$ORIGIN/lib（--disable-new-dtags），
+# - Linux：包内 lib/ 放 libonnxruntime.so (+ SONAME 符号链接 .so.1)；
+#   二进制链接期写入 DT_RPATH=$ORIGIN/lib（--disable-new-dtags），
 #   直接运行与 run-*.sh 均可优先命中包内库。
-# - macOS：包内 lib/ 随带 libonnxruntime.<ver>.dylib 与 libomp.dylib（Homebrew
-#   OpenMP 运行时），并用 install_name_tool 给每个 bin 加 LC_RPATH=@executable_path/lib、
-#   把 libomp 绝对路径改为 @rpath/libomp.dylib，最后全部 ad-hoc 重签并校验无外部
-#   /opt/homebrew 或 /usr/local 依赖。
+# - macOS：包内 lib/ 随带 libonnxruntime.<ver>.dylib（+ libonnxruntime.dylib 软链）
+#   与 libomp.dylib（Homebrew OpenMP 运行时），并用 install_name_tool 给每个 bin
+#   加 LC_RPATH=@executable_path/lib、把 libomp 绝对路径改为 @rpath/libomp.dylib，
+#   最后全部 ad-hoc 重签并校验无外部 /opt/homebrew 或 /usr/local 依赖。
 
 name: release
 
@@ -65,14 +65,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   ORT_VERSION: "1.22.1"
-  # 发布档位：thin LTO + codegen units 8 + 剥符号（经 CARGO_PROFILE_*
-  # 环境变量下发，不动 workspace Cargo.toml，本地构建行为不受影响）。
-  # cgu=1 禁止单 crate 内多核并行 codegen，Intel 3-4 核 runner 上拖慢
-  # 明显；ThinLTO 本身已跨 CGU 优化，1→8 的运行时差异在 1-3% 且算力
-  # 大头在 C++ 引擎（ORT/CT2）侧，用户无感。
-  CARGO_PROFILE_RELEASE_LTO: thin
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '8'
-  CARGO_PROFILE_RELEASE_STRIP: symbols
+  # [profile.release]（opt-level="s", lto="thin", codegen-units=8, strip="symbols"）
+  # 已统一收敛至工作区 Cargo.toml，CI 与本地构建保持一致。
 
 
 jobs:
@@ -137,15 +131,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
             libasound2-dev \
             libudev-dev \
-            libayatana-appindicator3-dev \
             libglib2.0-dev \
-            libxdo-dev \
             libpipewire-0.3-dev \
             libspa-0.2-dev \
+            libdbus-1-dev \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libegl-dev \
             ninja-build \
             lld \
             libgbm-dev \
@@ -165,11 +159,7 @@ jobs:
           key: ccache-${{ matrix.target }}
           max-size: 1G
 
-      # ---- onnxruntime 准备（NuGet 统一源，按平台分支落位）----
-      # unix：nuget 主包（zip）解出 runtimes/<rid>/native/ → /opt 布局 +
-      # 手写 .pc（探测名 libonnxruntime——ort-sys probe 的名字）。
-      # 来源改 NuGet 的原因：微软官方 GitHub 仓库 2026-11-17 起整体 404，
-      # GH release 资产全灭；PyPI/NuGet 分发未受影响。
+      # ---- onnxruntime 运行时准备（NuGet 统一源，仅随分发包携带，ort load-dynamic 运行期加载）----
       - name: Prepare onnxruntime (unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -178,9 +168,8 @@ jobs:
           curl -sSL -o /tmp/ort.nupkg \
             "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/${ORT_VERSION}"
           mkdir -p /tmp/ortx && cd /tmp/ortx
-          unzip -q /tmp/ort.nupkg 'runtimes/*' 'build/native/include/*'
-          sudo mkdir -p /opt/onnxruntime/lib /opt/onnxruntime/include
-          sudo cp -r build/native/include/. /opt/onnxruntime/include/
+          unzip -q /tmp/ort.nupkg 'runtimes/*'
+          sudo mkdir -p /opt/onnxruntime/lib
           case "$ORT_RID" in
             linux-*)
               sudo cp "runtimes/$ORT_RID/native/libonnxruntime.so" /opt/onnxruntime/lib/
@@ -191,60 +180,20 @@ jobs:
               sudo cp "runtimes/$ORT_RID/native/libonnxruntime.dylib" /opt/onnxruntime/lib/
               ;;
           esac
-          sudo mkdir -p /opt/onnxruntime/lib/pkgconfig
-          sudo tee /opt/onnxruntime/lib/pkgconfig/libonnxruntime.pc >/dev/null <<EOF
-          prefix=/opt/onnxruntime
-          libdir=\${prefix}/lib
-          includedir=\${prefix}/include
 
-          Name: onnxruntime
-          Description: ONNX Runtime (dynamic link)
-          Version: ${ORT_VERSION}
-          Libs: -L\${libdir} -lonnxruntime
-          Cflags: -I\${includedir}
-          EOF
-          echo "PKG_CONFIG_PATH=/opt/onnxruntime/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
-
-      # Windows：同一 nuget 主包，tar (bsdtar) 按 RID 选择性解压（比
-      # Expand-Archive 全量解 500MB 快得多）+ pkgconfiglite 提供探测。
-      - name: Prepare onnxruntime + pkg-config (windows)
+      # Windows：同一 nuget 主包，tar (bsdtar) 按 RID 选择性解压（仅需 onnxruntime.dll）
+      - name: Prepare onnxruntime (windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          choco install pkgconfiglite --no-progress -y
-          # PATH 加固：Strawberry Perl 自带 pkg-config（perl 脚本，缺 Pod::Usage
-          # 直接崩）；GITHUB_PATH 前插 chocolatey\bin 确保命中 pkgconfiglite 的 exe
-          Add-Content $env:GITHUB_PATH "C:\ProgramData\chocolatey\bin"
-          if (-not (Test-Path "C:\ProgramData\chocolatey\bin\pkg-config.exe")) { throw "pkgconfiglite install failed" }
           $rid = $env:ORT_RID
           $url = "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/$env:ORT_VERSION"
           Invoke-WebRequest -Uri $url -OutFile C:\ort.zip
           New-Item -ItemType Directory -Force C:\ort-raw | Out-Null
-          tar -xf C:\ort.zip -C C:\ort-raw "runtimes/$rid/native" "build/native/include"
-          New-Item -ItemType Directory -Force C:\onnxruntime\lib | Out-Null
-          Copy-Item C:\ort-raw\build\native\include C:\onnxruntime\include -Recurse -Force
+          tar -xf C:\ort.zip -C C:\ort-raw "runtimes/$rid/native"
+          New-Item -ItemType Directory -Force C:\onnxruntime | Out-Null
           Copy-Item "C:\ort-raw\runtimes\$rid\native\onnxruntime.dll" C:\onnxruntime\
-          Copy-Item "C:\ort-raw\runtimes\$rid\native\onnxruntime.lib" C:\onnxruntime\lib\
-          New-Item -ItemType Directory -Force C:\onnxruntime\lib\pkgconfig | Out-Null
-          $pc = @(
-            'prefix=C:/onnxruntime'
-            'libdir=${prefix}/lib'
-            ''
-            'Name: onnxruntime'
-            'Description: ONNX Runtime (dynamic link)'
-            "Version: $env:ORT_VERSION"
-            'Libs: -L${libdir} -lonnxruntime'
-            'Cflags: -I${prefix}/include'
-          ) -join "`n"
-          Set-Content -Path C:\onnxruntime\lib\pkgconfig\libonnxruntime.pc -Value $pc
-          "PKG_CONFIG_PATH=C:\onnxruntime\lib\pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-
-      # 断言：探测不到直接红，不给 ort-sys 静默回退静态库
-      # （回退会重新引入第二份 protobuf，运行期 SIGSEGV）的机会。
-      - name: Verify onnxruntime discoverable via pkg-config
-        shell: bash
-        run: pkg-config --modversion libonnxruntime
 
       # AppleClang 不带 OpenMP（CTranslate2 OPENMP_RUNTIME=COMP 需要），
       # 装 brew libomp 并用 OpenMP_ROOT 让 CMake 的 FindOpenMP 命中。
@@ -288,7 +237,7 @@ jobs:
           # ct2-prebuilt：链预编译归档（translate 的 feature；no-default 关掉
           # 源码编译的 ct2-dnnl——两者不能同开，onednn-src 会击穿跳过）
           cargo build --release --workspace --target ${{ matrix.target }} \
-            --no-default-features --features rumi-translate/ct2-prebuilt
+            --no-default-features --features rumi-translate/ct2-prebuilt,rumi-ui/ct2-prebuilt,rumi-server/ct2-prebuilt
         env:
           CXXFLAGS: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && '-march=x86-64' || '' }}
           OpenMP_ROOT: ${{ runner.os == 'macOS' && (runner.arch == 'ARM64' && '/opt/homebrew/opt/libomp' || '/usr/local/opt/libomp') || '' }}
@@ -313,7 +262,7 @@ jobs:
           #   系统里别的版本的 libonnxruntime.so.1 抢先；RPATH 才能让直接
           #   运行也优先用包内 lib/。GHA 表达式单引号字符串不做 $ 展开，写单 $）
           # - macOS：留空（沿用 config.toml；其 linux 段本就不适用）
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-Ctarget-feature=+crt-static' || (runner.os == 'Linux' && '-Clink-arg=-Wl,--exclude-libs,ALL -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--disable-new-dtags -Clink-arg=-Wl,-rpath,$ORIGIN/lib' || '') }}
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-Ctarget-feature=+crt-static -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF' || (runner.os == 'Linux' && '-Clink-arg=-Wl,--exclude-libs,ALL -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--gc-sections -Clink-arg=-Wl,--disable-new-dtags -Clink-arg=-Wl,-rpath,$ORIGIN/lib' || '-Clink-arg=-Wl,-dead_strip') }}
           CMAKE_C_COMPILER_LAUNCHER: ${{ runner.os != 'Windows' && 'ccache' || '' }}
           CMAKE_CXX_COMPILER_LAUNCHER: ${{ runner.os != 'Windows' && 'ccache' || '' }}
           CCACHE_BASEDIR: ${{ github.workspace }}
@@ -365,16 +314,11 @@ jobs:
             linux-*)
               # 实体 .so + SONAME 符号链接 .so.1（cp -P 保留链接，tar 同样保留）
               cp -P /opt/onnxruntime/lib/libonnxruntime.so /opt/onnxruntime/lib/libonnxruntime.so.1 "$stage/lib/"
-              # libxdo：dioxus-desktop 的菜单栏/托盘后端（muda / tray-icon）链入，
-              # 仅 rumi-ui 需要。构建机的 soname 换个发行版就可能不存在（Ubuntu
-              # 是 libxdo.so.3，Arch 的 xdotool 新版只有 .so.4），随包携带。
-              xdo=$(ldconfig -p | awk '/libxdo\.so\.[0-9]+/ && !f {print $NF; f=1}')
-              test -n "$xdo"
-              cp -L "$xdo" "$stage/lib/"
               ;;
             osx-*)
               cp /opt/onnxruntime/lib/libonnxruntime.dylib \
                 "$stage/lib/libonnxruntime.${ORT_VERSION}.dylib"
+              ln -sf "libonnxruntime.${ORT_VERSION}.dylib" "$stage/lib/libonnxruntime.dylib"
               # libomp：CTranslate2 的 OpenMP 运行时（brew libomp），未装 Homebrew
               # 的 macOS 用户会因硬编码 /opt/homebrew 或 /usr/local 路径启动失败，随包携带。
               omp_prefix="$(brew --prefix libomp)"
@@ -510,11 +454,8 @@ jobs:
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
           docker export "$cid" | tar -xf - -C "$SYSROOT" \
             usr/include usr/lib usr/lib64 usr/share/pkgconfig lib lib64 opt/onnxruntime
-          # 验证 sysroot 内 ORT pkg-config 可探测
-          PKG_CONFIG_ALLOW_CROSS=1 \
-          PKG_CONFIG_SYSROOT_DIR="$SYSROOT" \
-          PKG_CONFIG_LIBDIR="$SYSROOT/usr/lib/loongarch64-linux-gnu/pkgconfig:$SYSROOT/usr/share/pkgconfig:$SYSROOT/opt/onnxruntime/lib/pkgconfig" \
-            pkg-config --modversion libonnxruntime
+          # ort 改为 load-dynamic 运行期加载，仅需确认 sysroot 中有动态库供随包打包
+          test -e "$SYSROOT/opt/onnxruntime/lib/libonnxruntime.so"
 
           # CTranslate2 预编译静态库（deps release，龙芯无 oneDNN，仅 libctranslate2.a）
           mkdir -p ct2-prebuilt
@@ -548,8 +489,8 @@ jobs:
           export PKG_CONFIG_LIBDIR_loongarch64_unknown_linux_gnu="$SYSROOT/usr/lib/loongarch64-linux-gnu/pkgconfig:$SYSROOT/usr/share/pkgconfig:$SYSROOT/opt/onnxruntime/lib/pkgconfig"
           export BINDGEN_EXTRA_CLANG_ARGS_loongarch64_unknown_linux_gnu="--target=loongarch64-linux-gnu --sysroot=$SYSROOT"
           export CT2RS_PREBUILT_DIR="$PWD/ct2-prebuilt"
-          # --exclude-libs,ALL（防静态库符号劫持 ORT）+ DT_RPATH=$ORIGIN/lib
-          export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-Clink-arg=-Wl,--exclude-libs,ALL -Clink-arg=-Wl,--disable-new-dtags -Clink-arg=-Wl,-rpath,$ORIGIN/lib'
+          # --exclude-libs,ALL（防静态库符号劫持）+ --gc-sections + DT_RPATH=$ORIGIN/lib
+          export CARGO_TARGET_LOONGARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS='-Clink-arg=-Wl,--exclude-libs,ALL -Clink-arg=-Wl,--gc-sections -Clink-arg=-Wl,--disable-new-dtags -Clink-arg=-Wl,-rpath,$ORIGIN/lib'
           # --no-default-features：龙芯无 oneDNN，关掉默认 ct2-dnnl，只链预编译 libctranslate2.a
           cargo build --release --workspace --target loongarch64-unknown-linux-gnu --no-default-features
 
@@ -573,10 +514,6 @@ jobs:
           # 镜像里只有 libonnxruntime.so（无 .so.1 链接），解引用拷贝实体并建 SONAME 链接
           cp -L "$SYSROOT/opt/onnxruntime/lib/libonnxruntime.so" "dist/${stage}/lib/libonnxruntime.so"
           ln -sf libonnxruntime.so "dist/${stage}/lib/libonnxruntime.so.1"
-          # libxdo 随包携带（不同发行版 soname 不同，仅 rumi-ui 需要）
-          xdo=$(find "$SYSROOT/usr/lib/loongarch64-linux-gnu" -maxdepth 1 -name 'libxdo.so.[0-9]*' | sort | awk 'NR==1')
-          test -n "$xdo"
-          cp -L "$xdo" "dist/${stage}/lib/"
           cp README.md "dist/${stage}/" 2>/dev/null || true
 
           # 进 QEMU 龙芯容器跑加载器自检 + 冒烟执行（不设 LD_LIBRARY_PATH，验证 RPATH）

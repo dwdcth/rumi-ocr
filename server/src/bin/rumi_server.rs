@@ -46,6 +46,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
     }
 
+    rumi_core::logger::init();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -53,11 +54,18 @@ fn run(args: Vec<String>) -> Result<(), String> {
     runtime
         .block_on(async move {
             let (addr, handle) = serve(cfg).await?;
-            println!("rumi-server 监听 http://{addr}（Ctrl-C 退出）");
+            let msg = format!(
+                "rumi-server 监听 http://{addr}（浏览器访问打开 Web UI，API: /api/ocr，状态: /api，Ctrl-C 退出）"
+            );
+            rumi_core::logger::info("server", msg.clone());
+            println!("{msg}");
             if let Err(e) = tokio::signal::ctrl_c().await {
-                eprintln!("等待 Ctrl-C 失败：{e}");
+                let err = format!("等待 Ctrl-C 失败：{e}");
+                rumi_core::logger::err("server", err.clone());
+                eprintln!("{err}");
             }
             handle.shutdown().await;
+            rumi_core::logger::info("server", "已退出".into());
             println!("已退出");
             Ok::<(), std::io::Error>(())
         })

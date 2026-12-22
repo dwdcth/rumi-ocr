@@ -1,0 +1,21 @@
+[package]
+name = "rumi-core"
+version = "0.1.0"
+edition = "2024"
+description = "Rumi 共享后端核心（配置/日志/插件运行时/识别与后处理管线/统一 RumiBackend）"
+
+[lib]
+name = "rumi_core"
+path = "src/lib.rs"
+
+[dependencies]
+rumi-ocr = { path = "../ocr" }
+plugins-worker = { path = "../plugins-worker" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+dirs = "6"
+regex = "1"
+chrono = "0.4"

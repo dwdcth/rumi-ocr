@@ -3,8 +3,7 @@
 //! 无资源文件、无字体依赖：笔画在 100×100 设计框内手写坐标（讠 = 点 + 横折提，
 //! 只 = 口 + 八），用胶囊体（圆头粗线段）SDF 光栅化，自带抗锯齿。
 //! 经 image crate 编码 PNG（`app_icon_png`，可单测）→ 解码回 RGBA →
-//! `tao::window::Icon::from_rgba`，由 main() 经 `Config::with_icon` 设为窗口图标
-//! （dioxus-desktop config.rs：`with_icon(icon: Icon)` 写入 `window.window.window_icon`）。
+//! `cpui::Bitmap::from_rgba`，由 main() 经 `Options::icon` 设为窗口图标。
 
 use image::RgbaImage;
 
@@ -130,20 +129,24 @@ pub fn app_icon_png(size: u32) -> Vec<u8> {
     png
 }
 
-/// tao 窗口图标：PNG 往返验证后解码为 RGBA 交给 `Config::with_icon`
-pub fn window_icon() -> dioxus::desktop::tao::window::Icon {
-    let png = app_icon_png(256);
-    let img = image::load_from_memory(&png)
-        .expect("图标 PNG 解码失败")
-        .to_rgba8();
+/// 窗口图标位图：256px RGBA，交给 `cpui::Options::icon`
+pub fn window_bitmap() -> cpui::Bitmap {
+    let img = app_icon_image(256);
     let (w, h) = img.dimensions();
-    dioxus::desktop::tao::window::Icon::from_rgba(img.into_raw(), w, h)
-        .expect("窗口图标构造失败")
+    cpui::Bitmap::from_rgba(w, h, img.into_raw()).expect("窗口图标 Bitmap 构造失败")
+}
+
+/// 托盘图标位图：256px 等比缩到 64×64（HiDPI / Retina 清晰），交给 `cpui_desktop::Tray::new`
+pub fn tray_bitmap() -> cpui::Bitmap {
+    const TRAY_SIZE: u32 = 64;
+    let img = app_icon_image(256);
+    let small = image::imageops::resize(&img, TRAY_SIZE, TRAY_SIZE, image::imageops::FilterType::CatmullRom);
+    let (w, h) = small.dimensions();
+    cpui::Bitmap::from_rgba(w, h, small.into_raw()).expect("托盘图标 Bitmap 构造失败")
 }
 
 /// 托盘图标 RGBA：应用图标（256px）等比缩到 32×32（CatmullRom 高质量重采样），
-/// 与窗口图标同一视觉来源（打磨：原先托盘是另一套手绘放大镜，形象不统一）。
-/// 返回 32×32×4 的 RGBA buffer，tray.rs 直接 `Icon::from_rgba` 喂给托盘。
+/// 与窗口图标同一视觉来源（保留 32×32 纯函数及既有单测）。
 pub fn tray_icon_rgba() -> Vec<u8> {
     const TRAY_SIZE: u32 = 32;
     let png = app_icon_png(256);

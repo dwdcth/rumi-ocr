@@ -12,27 +12,60 @@ use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-/// 极简 HTTP/1.1 客户端：Connection: close + 读到 EOF，解析状态行与 body。
-fn http(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+/// 极简 HTTP/1.1 客户端（原始字节版）：用于校验 PNG/PDF 等二进制响应。
+fn http_raw(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String, Vec<u8>) {
     let mut s = std::net::TcpStream::connect(addr).expect("connect 失败（服务未起？）");
     let body = body.unwrap_or("");
+    let mut extra = String::new();
+    for (k, v) in extra_headers {
+        extra.push_str(&format!("{k}: {v}\r\n"));
+    }
     let req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).expect("写请求失败");
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).expect("读响应失败");
-    let text = String::from_utf8_lossy(&raw);
-    let status: u16 = text
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let headers = String::from_utf8_lossy(&raw[..split]).to_string();
+    let payload = if split + 4 <= raw.len() {
+        raw[split + 4..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let status: u16 = headers
         .split_whitespace()
         .nth(1)
         .and_then(|p| p.parse().ok())
         .unwrap_or(0);
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
+    (status, headers, payload)
+}
+
+/// 极简 HTTP/1.1 客户端：支持自定义请求头，返回 `(status, headers_raw, body)`。
+fn http_with_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String, String) {
+    let (status, headers, payload) = http_raw(addr, method, path, extra_headers, body);
+    (status, headers, String::from_utf8_lossy(&payload).to_string())
+}
+
+/// 极简 HTTP/1.1 客户端：Connection: close + 读到 EOF，解析状态行与 body。
+fn http(addr: SocketAddr, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
+    let (status, _, body) = http_with_headers(addr, method, path, &[], body);
     (status, body)
 }
 
@@ -537,5 +570,274 @@ async fn shutdown_stops_accepting() {
         std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(500)).is_err(),
         "shutdown 后端口应不再接受连接"
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn root_serves_html_for_browser_and_json_for_api() {
+    let (addr, handle, dir) = start("webneg", None).await;
+
+    // 浏览器 Accept: text/html → HTML + Vary: Accept
+    let (code, hdrs, body) = http_with_headers(
+        addr,
+        "GET",
+        "/",
+        &[("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")],
+        None,
+    );
+    let hdrs_lc = hdrs.to_ascii_lowercase();
+    assert_eq!(code, 200);
+    assert!(hdrs_lc.contains("content-type: text/html"), "headers: {hdrs}");
+    assert!(hdrs_lc.contains("vary: accept"), "headers: {hdrs}");
+    assert!(body.contains("Rumi OCR") && body.contains("/assets/app.js"));
+
+    // ?format=json 强制 JSON
+    let (code, hdrs, body) = http_with_headers(
+        addr,
+        "GET",
+        "/?format=json",
+        &[("Accept", "text/html")],
+        None,
+    );
+    let hdrs_lc = hdrs.to_ascii_lowercase();
+    assert_eq!(code, 200);
+    assert!(hdrs_lc.contains("content-type: application/json"), "headers: {hdrs}");
+    assert!(hdrs_lc.contains("vary: accept"), "headers: {hdrs}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["status"], "ok");
+
+    // application/json 权重高于 text/html → JSON
+    let (code, hdrs, body) = http_with_headers(
+        addr,
+        "GET",
+        "/",
+        &[("Accept", "application/json, text/html;q=0.5")],
+        None,
+    );
+    assert_eq!(code, 200);
+    assert!(hdrs.to_ascii_lowercase().contains("content-type: application/json"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["status"], "ok");
+
+    // /api 恒为 JSON，即使 Accept: text/html
+    let (code, hdrs, body) = http_with_headers(
+        addr,
+        "GET",
+        "/api",
+        &[("Accept", "text/html")],
+        None,
+    );
+    assert_eq!(code, 200);
+    assert!(hdrs.to_ascii_lowercase().contains("content-type: application/json"));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["status"], "ok");
+
+    handle.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_route_and_static_assets_served_offline() {
+    let (addr, handle, dir) = start("webassets", None).await;
+
+    for (path, expect_ct, expect_marker) in [
+        ("/web", "text/html", "box-overlay"),
+        ("/assets/app.css", "text/css", "--accent"),
+        ("/assets/app.js", "application/javascript", "/api/ocr"),
+        ("/favicon.svg", "image/svg+xml", "<svg"),
+    ] {
+        let (code, hdrs, body) = http_with_headers(addr, "GET", path, &[], None);
+        assert_eq!(code, 200, "GET {path} 应返回 200");
+        assert!(
+            hdrs.to_ascii_lowercase().contains(&format!("content-type: {expect_ct}")),
+            "GET {path} Content-Type 不符：{hdrs}"
+        );
+        assert!(body.contains(expect_marker), "GET {path} 缺少预期内容 {expect_marker}");
+    }
+
+    handle.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qr_make_and_scan_roundtrip() {
+    let (addr, handle, dir) = start("qrrt", None).await;
+
+    let (code, hdrs, png) = http_raw(
+        addr,
+        "POST",
+        "/api/qr/make",
+        &[],
+        Some(r#"{"text":"Rumi Web QR 2026","scale":8}"#),
+    );
+    assert_eq!(code, 200);
+    assert!(hdrs.to_ascii_lowercase().contains("content-type: image/png"));
+    assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let b64 = plugins_worker::base64_encode(&png);
+    let (code, body) = http(
+        addr,
+        "POST",
+        "/api/qr/scan",
+        Some(&format!(r#"{{"base64":"{b64}"}}"#)),
+    );
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], 100, "{body}");
+    assert!(v["data"].as_array().unwrap().iter().any(|x| x == "Rumi Web QR 2026"));
+
+    handle.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_layer_pdf_export_from_pages() {
+    let (addr, handle, dir) = start("dualpdf", None).await;
+    let req = format!(
+        r#"{{"filename":"demo.png","pages":[{{"base64":"{}","lines":[{{"text":"Hello Searchable","box":[[5,10],[55,10],[55,30],[5,30]],"score":0.95}}]}}]}}"#,
+        blank_png_b64()
+    );
+    let (code, hdrs, pdf) = http_raw(addr, "POST", "/api/pdf/dual", &[], Some(&req));
+    assert_eq!(code, 200, "headers: {hdrs}");
+    let hdrs_lc = hdrs.to_ascii_lowercase();
+    assert!(hdrs_lc.contains("content-type: application/pdf"), "{hdrs}");
+    assert!(hdrs_lc.contains("x-rumi-written:"), "{hdrs}");
+    assert!(pdf.starts_with(b"%PDF-"), "响应应为 PDF 魔数");
+
+    handle.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_and_logs_api_roundtrip() {
+    let (addr, handle, dir) = start("setlogs", None).await;
+
+    let (code, body) = http(addr, "GET", "/api/settings", None);
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], 100);
+    assert_eq!(v["settings"]["layout"], "by_line");
+    assert!(v["settings"].get("token").is_none(), "不应返回明文 token");
+
+    let (code, body) = http(
+        addr,
+        "POST",
+        "/api/settings",
+        Some(r#"{"layout":"merge_para","formula_mode":true,"ignore_rules":["([bad","^ok$"],"ignore_regions":[[0.1,0.1,0.2,0.2]]}"#),
+    );
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], 100, "{body}");
+    assert_eq!(v["settings"]["layout"], "merge_para");
+    assert_eq!(v["settings"]["formula_mode"], true);
+    assert_eq!(v["bad_regex"], serde_json::json!(["([bad"]));
+
+    let (code, body) = http(addr, "GET", "/api/logs?tail=1024", None);
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], 100);
+    assert!(v["text"].is_string());
+
+    handle.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugins_api_list_info_save_switch_and_traversal_blocked() {
+    let (addr, handle, dir) = start("plugapi", None).await;
+
+    let (code, body) = http(addr, "GET", "/api/plugins", None);
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], 100);
+    assert!(
+        v["plugins"].as_array().unwrap().iter().any(|x| x == "demo_AbaOCR"),
+        "应发现 demo_AbaOCR：{body}"
+    );
+
+    let (code, body) = http(addr, "GET", "/api/plugins/demo_AbaOCR", None);
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], 100, "{body}");
+    assert_eq!(v["name"], "demo_AbaOCR");
+    assert!(v["local_fields"].is_array());
+
+    // 路径穿越应被拒绝
+    let (code, body) = http(addr, "GET", "/api/plugins/..%2Fsecret", None);
+    assert_eq!(code, 400, "traversal resp: {body}");
+
+    // 保存并激活插件
+    let (code, body) = http(
+        addr,
+        "POST",
+        "/api/plugins/demo_AbaOCR",
+        Some(r#"{"global":{},"local":{"language":"en_US"},"activate":true}"#),
+    );
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], 100, "{body}");
+    assert_eq!(v["engine"], "plugin:demo_AbaOCR");
+
+    let (_, body) = http(addr, "POST", "/api/ocr", Some(r#"{"path":"/tmp/x.png"}"#));
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], 100, "{body}");
+    assert_eq!(v["data"][0]["text"], "Aba Aba Aba");
+
+    // 切回原生
+    let (code, body) = http(addr, "POST", "/api/plugins/native", None);
+    assert_eq!(code, 200);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["engine"], "native");
+
+    handle.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn token_auth_protects_new_api_endpoints() {
+    let (addr, handle, dir) = start("tokall", Some("token = \"s3cret\"\n")).await;
+
+    for (method, path, body) in [
+        ("GET", "/api/settings", None),
+        ("POST", "/api/settings", Some("{}")),
+        ("GET", "/api/plugins", None),
+        ("POST", "/api/plugins/native", None),
+        ("GET", "/api/logs", None),
+        ("POST", "/api/qr/make", Some(r#"{"text":"x"}"#)),
+        ("POST", "/api/qr/scan", Some(r#"{"base64":"x"}"#)),
+        ("POST", "/api/pdf/dual", Some("{}")),
+    ] {
+        let (code, _) = http(addr, method, path, body);
+        assert_eq!(code, 401, "{method} {path} 无 token 应返回 401");
+    }
+
+    handle.shutdown().await;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ocr_with_ignore_regions_and_qr_param() {
+    if !native_available() {
+        return;
+    }
+    let (addr, handle, dir) = start("ocrqr", None).await;
+
+    let (_, _, qr_png) = http_raw(
+        addr,
+        "POST",
+        "/api/qr/make",
+        &[],
+        Some(r#"{"text":"OCR-QR-CHECK","scale":6}"#),
+    );
+    let b64 = plugins_worker::base64_encode(&qr_png);
+    let req = format!(
+        r#"{{"base64":"{b64}","with_qr":true,"ignore_regions":[[0.0,0.0,0.02,0.02]]}}"#
+    );
+    let (code, body) = http(addr, "POST", "/api/ocr", Some(&req));
+    assert_eq!(code, 200);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], 100, "{body}");
+    assert!(
+        v["qr"].as_array().unwrap().iter().any(|x| x == "OCR-QR-CHECK"),
+        "响应应包含二维码文本：{body}"
+    );
+
+    handle.shutdown().await;
     std::fs::remove_dir_all(&dir).unwrap();
 }
