@@ -1,4 +1,4 @@
-# rumi 多平台自动打包（tag v* 触发 / 手动 workflow_dispatch）。
+# rumi 多平台手动打包（仅 workflow_dispatch 触发，避免无意推送 tag 消耗 CI 额度）。
 # 结构参考 docforge 的 release.yml（7 目标 + SHA256SUMS + gh-release），
 # 但目标组合按 rumi 的依赖现实做了替换：
 #
@@ -46,8 +46,6 @@ concurrency:
 
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       version-suffix:
