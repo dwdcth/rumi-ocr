@@ -11,7 +11,9 @@ use rumi_core::RumiBackend;
 use crate::bus::{AppMsg, UiBus};
 use crate::settings;
 
-pub use rumi_core::plugins::{FieldKind, FieldView, PluginInfoView, merge_coerce, merge_form, parse_schema};
+pub use rumi_core::plugins::{FieldKind, FieldView, PluginInfoView, parse_schema};
+#[cfg(test)]
+pub use rumi_core::plugins::{merge_coerce, merge_form};
 
 fn rt() -> &'static rumi_core::plugins::PluginRuntime {
     RumiBackend::global().plugins()

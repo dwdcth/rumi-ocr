@@ -121,6 +121,7 @@ fn app_icon_image(size: u32) -> RgbaImage {
 }
 
 /// 图标 PNG 字节（256px 用于窗口图标；亦可作打包资源）
+#[cfg(test)]
 pub fn app_icon_png(size: u32) -> Vec<u8> {
     let mut png = Vec::new();
     app_icon_image(size)
@@ -152,6 +153,7 @@ pub fn tray_bitmap() -> cpui::Bitmap {
 
 /// 托盘图标 RGBA：应用图标（256px）等比缩到 32×32（CatmullRom 高质量重采样），
 /// 与窗口图标同一视觉来源（保留 32×32 纯函数及既有单测）。
+#[cfg(test)]
 pub fn tray_icon_rgba() -> Vec<u8> {
     const TRAY_SIZE: u32 = 32;
     let png = app_icon_png(256);

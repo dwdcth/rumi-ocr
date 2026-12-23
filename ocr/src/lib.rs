@@ -456,7 +456,7 @@ pub fn load_frame_from_bytes(bytes: &[u8]) -> Result<RgbaImage, OcrError> {
 }
 
 /// 默认渲染 DPI（200：poppler 默认 150 对小字偏糊，300 体积翻倍收益有限）。
-const PDF_DEFAULT_DPI: u32 = 200;
+pub const PDF_DEFAULT_DPI: u32 = 200;
 
 /// PDF → 按页 RGBA 图像列表（M3 §3）。
 ///
@@ -497,6 +497,49 @@ pub fn load_pdf_bytes_dpi(bytes: Vec<u8>, dpi: u32) -> Result<Vec<RgbaImage>, Oc
     pdf_bytes_via_hayro(bytes, "<memory>", dpi, None)
 }
 
+/// 分批流式光栅化本地 PDF（复用单个 `Pdf` 与 `RenderCache`，内存中最多驻留 `batch_size` 帧）。
+pub fn for_each_pdf_batch(
+    path: &Path,
+    batch_size: usize,
+    on_batch: impl FnMut(usize, usize, Vec<RgbaImage>) -> Result<(), OcrError>,
+) -> Result<(), OcrError> {
+    for_each_pdf_batch_dpi(path, PDF_DEFAULT_DPI, batch_size, on_batch)
+}
+
+/// [`for_each_pdf_batch`] 的显式 DPI 版本。
+pub fn for_each_pdf_batch_dpi(
+    path: &Path,
+    dpi: u32,
+    batch_size: usize,
+    on_batch: impl FnMut(usize, usize, Vec<RgbaImage>) -> Result<(), OcrError>,
+) -> Result<(), OcrError> {
+    if !path.is_file() {
+        return Err(OcrError::Pdf(format!("文件不存在：{}", path.display())));
+    }
+    let bytes = std::fs::read(path)?;
+    let label = path.display().to_string();
+    for_each_pdf_batch_bytes_impl(bytes, &label, dpi, None, batch_size, on_batch)
+}
+
+/// 分批流式光栅化内存 PDF 字节（免临时文件往返，峰值内存仅 `batch_size` 帧）。
+pub fn for_each_pdf_batch_bytes(
+    bytes: Vec<u8>,
+    batch_size: usize,
+    on_batch: impl FnMut(usize, usize, Vec<RgbaImage>) -> Result<(), OcrError>,
+) -> Result<(), OcrError> {
+    for_each_pdf_batch_bytes_dpi(bytes, PDF_DEFAULT_DPI, batch_size, on_batch)
+}
+
+/// [`for_each_pdf_batch_bytes`] 的显式 DPI 版本。
+pub fn for_each_pdf_batch_bytes_dpi(
+    bytes: Vec<u8>,
+    dpi: u32,
+    batch_size: usize,
+    on_batch: impl FnMut(usize, usize, Vec<RgbaImage>) -> Result<(), OcrError>,
+) -> Result<(), OcrError> {
+    for_each_pdf_batch_bytes_impl(bytes, "<memory>", dpi, None, batch_size, on_batch)
+}
+
 /// hayro 渲染闭区间页（1 起始）。`range = None` 渲染全文档。
 ///
 /// 白底合成（`bg_color = WHITE`）直接产出 RGBA8，单边像素设 16384 上界
@@ -517,6 +560,22 @@ fn pdf_bytes_via_hayro(
     dpi: u32,
     range: Option<(u32, u32)>,
 ) -> Result<Vec<RgbaImage>, OcrError> {
+    let mut out = Vec::new();
+    for_each_pdf_batch_bytes_impl(bytes, label, dpi, range, usize::MAX, |_start, _total, chunk| {
+        out.extend(chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn for_each_pdf_batch_bytes_impl(
+    bytes: Vec<u8>,
+    label: &str,
+    dpi: u32,
+    range: Option<(u32, u32)>,
+    batch_size: usize,
+    mut on_batch: impl FnMut(usize, usize, Vec<RgbaImage>) -> Result<(), OcrError>,
+) -> Result<(), OcrError> {
     use hayro::hayro_interpret::InterpreterSettings;
     use hayro::hayro_syntax::Pdf;
     use hayro::vello_cpu::color::palette::css::WHITE;
@@ -527,52 +586,66 @@ fn pdf_bytes_via_hayro(
     let pdf = Pdf::new(bytes)
         .map_err(|e| OcrError::Pdf(format!("hayro 打开 PDF 失败（{label}）：{e:?}")))?;
     let pages = pdf.pages();
+    let total_pages = pages.len();
     let (first, last) = match range {
         Some((f, l)) => (f, l),
-        None => (1, pages.len() as u32),
+        None => (1, total_pages as u32),
     };
-    if first == 0 || last < first || last as usize > pages.len() {
+    if first == 0 || last < first || last as usize > total_pages {
         return Err(OcrError::Pdf(format!(
-            "PDF 渲染页区间越界：{first}..={last}（总页数 {}）",
-            pages.len()
+            "PDF 渲染页区间越界：{first}..={last}（总页数 {total_pages}）"
         )));
     }
 
+    let step = batch_size.max(1);
     let base_scale = (dpi.max(1) as f32) / 72.0;
     let cache = RenderCache::new();
     let interpreter_settings = InterpreterSettings::default();
     let render_settings = RenderSettings::default();
 
-    let mut out = Vec::with_capacity((last - first + 1) as usize);
-    for page_no in first..=last {
-        let page = &pages[(page_no - 1) as usize];
-        let (pw, ph) = page.render_dimensions();
-        let max_dim = pw.max(ph).max(1.0);
-        let scale = if max_dim * base_scale > MAX_RENDER_SIDE {
-            MAX_RENDER_SIDE / max_dim
-        } else {
-            base_scale
-        };
-        let pixmap = hayro::render(
-            page,
-            &cache,
-            &interpreter_settings,
-            &render_settings,
-            &PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE },
-        );
-        let w = u32::from(pixmap.width());
-        let h = u32::from(pixmap.height());
-        if w == 0 || h == 0 {
-            return Err(OcrError::Pdf(format!("hayro 渲染第 {page_no} 页尺寸为空（{w}x{h}）")));
+    let mut page_no = first;
+    while page_no <= last {
+        let batch_end = page_no
+            .saturating_add(step.min(u32::MAX as usize) as u32 - 1)
+            .min(last);
+        let batch_len = (batch_end - page_no + 1) as usize;
+        let batch_start_0 = (page_no - 1) as usize;
+        let mut chunk = Vec::with_capacity(batch_len);
+        for pno in page_no..=batch_end {
+            let page = &pages[(pno - 1) as usize];
+            let (pw, ph) = page.render_dimensions();
+            let max_dim = pw.max(ph).max(1.0);
+            let scale = if max_dim * base_scale > MAX_RENDER_SIDE {
+                MAX_RENDER_SIDE / max_dim
+            } else {
+                base_scale
+            };
+            let pixmap = hayro::render(
+                page,
+                &cache,
+                &interpreter_settings,
+                &render_settings,
+                &PixmapSettings { x_scale: scale, y_scale: scale, bg_color: WHITE },
+            );
+            let w = u32::from(pixmap.width());
+            let h = u32::from(pixmap.height());
+            if w == 0 || h == 0 {
+                return Err(OcrError::Pdf(format!("hayro 渲染第 {pno} 页尺寸为空（{w}x{h}）")));
+            }
+            // 白底（opaque WHITE）合成后 alpha=255，AlphaPremultiplied 零拷贝直取缓冲。
+            let raw = pixmap.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied);
+            let img = image::RgbaImage::from_raw(w, h, raw).ok_or_else(|| {
+                OcrError::Pdf(format!("hayro 渲染第 {pno} 页像素缓冲长度异常（{w}x{h}）"))
+            })?;
+            chunk.push(img);
         }
-        // 白底（opaque WHITE）合成后 alpha=255，AlphaPremultiplied 零拷贝直取缓冲。
-        let raw = pixmap.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied);
-        let img = image::RgbaImage::from_raw(w, h, raw).ok_or_else(|| {
-            OcrError::Pdf(format!("hayro 渲染第 {page_no} 页像素缓冲长度异常（{w}x{h}）"))
-        })?;
-        out.push(img);
+        on_batch(batch_start_0, total_pages, chunk)?;
+        page_no = match batch_end.checked_add(1) {
+            Some(next) => next,
+            None => break,
+        };
     }
-    Ok(out)
+    Ok(())
 }
 
 /// 扫描图像中的二维码，返回全部解码文本（M3 §4）。
@@ -864,6 +937,31 @@ mod tests {
         assert!(
             cands.last().is_some_and(|p| p.components().count() == 1),
             "末尾应保留裸库名兜底：{cands:?}"
+        );
+    }
+
+    #[test]
+    fn for_each_pdf_batch_bytes_matches_load_pdf_bytes() {
+        let mut doc = oxidize_pdf::Document::new();
+        doc.add_page(oxidize_pdf::Page::new(100.0, 120.0));
+        doc.add_page(oxidize_pdf::Page::new(150.0, 80.0));
+        let pdf = doc.to_bytes().expect("构造内存 PDF 失败");
+
+        let all = load_pdf_bytes_dpi(pdf.clone(), 72).expect("全量渲染失败");
+        assert_eq!(all.len(), 2);
+
+        let mut batches = Vec::new();
+        for_each_pdf_batch_bytes_dpi(pdf, 72, 1, |start, total, chunk| {
+            assert_eq!(total, 2);
+            assert_eq!(chunk.len(), 1);
+            batches.push((start, chunk[0].dimensions()));
+            Ok(())
+        })
+        .expect("分批渲染失败");
+
+        assert_eq!(
+            batches,
+            vec![(0, all[0].dimensions()), (1, all[1].dimensions())]
         );
     }
 }

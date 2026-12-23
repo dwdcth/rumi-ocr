@@ -61,6 +61,7 @@ impl BatchFileOut {
             error: Some(why),
         }
     }
+    #[cfg(test)]
     pub fn dual_pages(&self, lines: Vec<Vec<OcrLine>>) -> Vec<(Vec<u8>, Vec<OcrLine>)> {
         self.page_pngs.iter().cloned().zip(lines).collect()
     }
@@ -90,29 +91,24 @@ pub fn render_batch<F: FnMut(usize, usize)>(
 
 fn process_one(path: &str, with_qr: bool) -> BatchFileOut {
     let p = Path::new(path);
-    let frames = if p.extension().map_or(false, |e| e.eq_ignore_ascii_case("pdf")) {
-        rumi_ocr::load_pdf(p)
-    } else {
-        rumi_ocr::load_frame(p).map(|f| vec![f])
-    };
-    let frames = match frames {
-        Ok(f) => f,
-        Err(e) => return BatchFileOut::err(path.to_string(), e.to_string()),
-    };
-    let qr = if with_qr {
-        frames.iter().flat_map(rumi_ocr::scan_qr).collect()
-    } else {
-        vec![]
-    };
     let st = crate::settings::get();
     let opts = OcrOpts::from_settings();
-    let mut pages = Vec::with_capacity(frames.len());
-    let mut page_pngs = Vec::with_capacity(frames.len());
-    let mut lines_full = Vec::with_capacity(frames.len());
-    if matches!(st.engine_choice(), rumi_core::settings::EngineChoice::Native)
-        && frames.len() > 1
-    {
-        for chunk in frames.chunks(4) {
+    let is_native = matches!(st.engine_choice(), rumi_core::settings::EngineChoice::Native);
+    let mut pages = Vec::new();
+    let mut page_pngs = Vec::new();
+    let mut lines_full = Vec::new();
+    let mut qr = Vec::new();
+
+    let mut handle_chunk = |chunk: &[image::RgbaImage], total_hint: usize| -> Result<(), String> {
+        if pages.capacity() == 0 && total_hint > 0 {
+            pages.reserve(total_hint);
+            page_pngs.reserve(total_hint);
+            lines_full.reserve(total_hint);
+        }
+        if with_qr {
+            qr.extend(chunk.iter().flat_map(rumi_ocr::scan_qr));
+        }
+        if is_native && chunk.len() > 1 {
             let masked: Vec<Option<image::RgbaImage>> = chunk
                 .iter()
                 .map(|frame| {
@@ -136,36 +132,50 @@ fn process_one(path: &str, with_qr: bool) -> BatchFileOut {
                 .zip(&masked)
                 .map(|(orig, m)| m.as_ref().unwrap_or(orig))
                 .collect();
-            let batch_raw = match rumi_ocr::OcrEngine::global().recognize_many_refs(&refs) {
-                Ok(r) => r,
-                Err(e) => return BatchFileOut::err(path.to_string(), e.to_string()),
-            };
+            let batch_raw = rumi_ocr::OcrEngine::global()
+                .recognize_many_refs(&refs)
+                .map_err(|e| e.to_string())?;
             for (frame, raw) in chunk.iter().zip(batch_raw) {
-                let (png, raw) = match export_page(frame, raw) {
-                    Ok(v) => v,
-                    Err(e) => return BatchFileOut::err(path.to_string(), e),
-                };
+                let (png, raw) = export_page(frame, raw)?;
+                pages.push(to_ui_lines(raw.clone(), &opts));
+                lines_full.push(raw);
+                page_pngs.push(png);
+            }
+        } else {
+            for frame in chunk {
+                let raw = rumi_core::RumiBackend::global()
+                    .recognize_raw_rgba_with_settings(frame, &st, Some(false), &[])
+                    .map(|(lines, _)| lines)?;
+                let (png, raw) = export_page(frame, raw)?;
                 pages.push(to_ui_lines(raw.clone(), &opts));
                 lines_full.push(raw);
                 page_pngs.push(png);
             }
         }
+        Ok(())
+    };
+
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+        let mut inner_err: Option<String> = None;
+        let res = rumi_ocr::for_each_pdf_batch(p, 4, |_start, total, chunk| {
+            handle_chunk(&chunk, total).map_err(|e| {
+                inner_err = Some(e.clone());
+                rumi_ocr::OcrError::Pdf(e)
+            })
+        });
+        if let Err(e) = res {
+            return BatchFileOut::err(
+                path.to_string(),
+                inner_err.unwrap_or_else(|| e.to_string()),
+            );
+        }
     } else {
-        for frame in &frames {
-            let raw = match rumi_core::RumiBackend::global()
-                .recognize_raw_rgba_with_settings(frame, &st, Some(false), &[])
-                .map(|(lines, _)| lines)
-            {
-                Ok(r) => r,
-                Err(e) => return BatchFileOut::err(path.to_string(), e),
-            };
-            let (png, raw) = match export_page(frame, raw) {
-                Ok(v) => v,
-                Err(e) => return BatchFileOut::err(path.to_string(), e),
-            };
-            pages.push(to_ui_lines(raw.clone(), &opts));
-            lines_full.push(raw);
-            page_pngs.push(png);
+        let frame = match rumi_ocr::load_frame(p) {
+            Ok(f) => f,
+            Err(e) => return BatchFileOut::err(path.to_string(), e.to_string()),
+        };
+        if let Err(e) = handle_chunk(std::slice::from_ref(&frame), 1) {
+            return BatchFileOut::err(path.to_string(), e);
         }
     }
     BatchFileOut::ok(path.to_string(), pages, page_pngs, lines_full, qr)
@@ -194,6 +204,7 @@ fn searchable_pdf_name(path: &str) -> String {
     format!("{stem}.searchable.pdf")
 }
 
+#[cfg(test)]
 pub use rumi_core::pipeline::filter_ignored_lines;
 
 fn export_dual_pdfs(outs: &[BatchFileOut], dir: &Path) -> String {
@@ -204,9 +215,14 @@ fn export_dual_pdfs(outs: &[BatchFileOut], dir: &Path) -> String {
         if o.error.is_some() {
             continue;
         }
-        let pages = o.dual_pages(o.lines_full.clone());
+        let refs: Vec<(&[u8], &[OcrLine])> = o
+            .page_pngs
+            .iter()
+            .zip(&o.lines_full)
+            .map(|(png, lines)| (png.as_slice(), lines.as_slice()))
+            .collect();
         let out_path = dir.join(searchable_pdf_name(&o.path));
-        match rumi_core::pipeline::export_dual_pdf_to_path(&out_path, &pages, &rules) {
+        match rumi_core::pipeline::export_dual_pdf_to_path_refs(&out_path, &refs, &rules) {
             Ok(s) => {
                 ok += 1;
                 written += s.written;

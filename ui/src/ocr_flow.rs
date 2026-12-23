@@ -255,6 +255,7 @@ pub fn prune_history_dir(dir: &Path, cap: usize) -> usize {
 }
 
 /// PNG 字节 → 等比缩略图 PNG 字节（最长边钳到 [`THUMB_MAX_EDGE`]，小图不放大）。
+#[cfg(test)]
 pub fn thumb_png_of(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let img = image::load_from_memory(png).ok()?;
     let thumb = {
@@ -296,7 +297,7 @@ pub fn thumb_bitmap_from_frame(frame: &Frame) -> Option<cpui::Bitmap> {
 }
 
 /// PNG 字节 → 缩略图 `cpui::Bitmap`（免 base64 编码）。
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn thumb_bitmap_of(png: &[u8]) -> Option<cpui::Bitmap> {
     let img = image::load_from_memory(png).ok()?;
     let thumb = if img.width().max(img.height()) <= THUMB_MAX_EDGE {
@@ -317,6 +318,7 @@ pub fn picker_frame_store(frame: Frame) {
     *PICKER_FRAME.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
 }
 
+#[cfg(test)]
 pub fn picker_frame_take() -> Option<Frame> {
     PICKER_FRAME.lock().unwrap_or_else(|p| p.into_inner()).take()
 }
@@ -382,6 +384,7 @@ pub fn region_wants_builtin(cap: &Capturer) -> bool {
 }
 
 /// 应用忽略区域（委托 `rumi_core::pipeline::apply_ignore_regions_rgba`）。
+#[cfg(test)]
 pub fn apply_ignore_regions(frame: &mut Frame, regions: &[[f32; 4]]) {
     rumi_core::pipeline::apply_ignore_regions_rgba(&mut frame.rgba, frame.width, frame.height, regions);
 }

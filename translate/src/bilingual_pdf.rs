@@ -22,7 +22,7 @@
 //! skipped——与 dual_pdf 同款降级语义）。刻意不加 translate→ocr 依赖，
 //! 保持 translate 轻依赖。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use docforge::emit::{TranslationPair, TranslationUnit};
 use docforge::writeback::appendix;
@@ -325,13 +325,110 @@ impl Flow {
 // 链，仅改日志前缀为 bilingual_pdf；TTC 剥离逻辑与注释逐行照抄）
 // ---------------------------------------------------------------------------
 
-/// 系统里探测 CJK 字体的候选路径（按序尝试，取第一个可用的）。
-const CJK_FONT_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", // Arch
-    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", // Arch
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", // Debian/Ubuntu（fonts-noto-cjk）
-    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", // Debian/Ubuntu
-];
+/// 跨平台探测 CJK 字体候选路径（支持 `RUMI_CJK_FONT` 环境变量覆盖）。
+fn cjk_font_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(p) = std::env::var_os("RUMI_CJK_FONT")
+        && !p.is_empty()
+    {
+        out.push(PathBuf::from(p));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let win_fonts = PathBuf::from(r"C:\Windows\Fonts");
+        for name in [
+            "msyh.ttc",
+            "msyhbd.ttc",
+            "simhei.ttf",
+            "simsun.ttc",
+            "Deng.ttf",
+            "NotoSansCJK-Regular.ttc",
+        ] {
+            out.push(win_fonts.join(name));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let user_fonts = PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts");
+            out.push(user_fonts.join("NotoSansCJK-Regular.ttc"));
+            out.push(user_fonts.join("msyh.ttc"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for p in [
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/Library/Fonts/NotoSansCJK-Regular.ttc",
+        ] {
+            out.push(PathBuf::from(p));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            out.push(PathBuf::from(home).join("Library/Fonts/NotoSansCJK-Regular.ttc"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let user = PathBuf::from(home).join(".local/share/fonts");
+            for name in [
+                "NotoSansCJK-Regular.ttc",
+                "msyh.ttc",
+                "SourceHanSansCN-Regular.otf",
+            ] {
+                out.push(user.join(name));
+            }
+        }
+        for p in [
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/google-noto-sans-cjk-ttc/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+        ] {
+            out.push(PathBuf::from(p));
+        }
+        if !out.iter().any(|p| p.is_file()) {
+            let mut roots = vec![PathBuf::from("/usr/share/fonts")];
+            if let Some(home) = std::env::var_os("HOME") {
+                roots.push(PathBuf::from(home).join(".local/share/fonts"));
+            }
+            for root in roots {
+                scan_cjk_fonts(&root, 3, &mut out);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn scan_cjk_fonts(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            scan_cjk_fonts(&p, depth - 1, out);
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let ext_ok = lower.ends_with(".ttc") || lower.ends_with(".ttf") || lower.ends_with(".otf");
+        let name_ok = ["notosanscjk", "sourcehansans", "wqy-", "msyh", "simhei", "pingfang"]
+            .iter()
+            .any(|k| lower.contains(k));
+        if ext_ok && name_ok {
+            out.push(p);
+        }
+    }
+}
 
 /// 嵌入字体在 PDF 资源字典里的名字。
 const EMBED_FONT_NAME: &str = "RumiCjk";
@@ -361,8 +458,8 @@ fn load_embeddable_font() -> Option<Vec<u8>> {
     static CACHE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
     CACHE
         .get_or_init(|| {
-            for path in CJK_FONT_CANDIDATES {
-                let Ok(bytes) = std::fs::read(path) else { continue };
+            for path in cjk_font_candidates() {
+                let Ok(bytes) = std::fs::read(&path) else { continue };
                 let face = if bytes.starts_with(b"ttcf") {
                     extract_ttc_face(&bytes)
                 } else {
@@ -371,7 +468,7 @@ fn load_embeddable_font() -> Option<Vec<u8>> {
                 if face.is_some() {
                     return face;
                 }
-                eprintln!("bilingual_pdf：字体 {path} 无法使用，尝试下一候选");
+                eprintln!("bilingual_pdf：字体 {} 无法使用，尝试下一候选", path.display());
             }
             None
         })
@@ -592,7 +689,7 @@ mod tests {
     /// 全缺席的环境（精简 CI）允许 None。
     #[test]
     fn font_candidates_yield_standalone_sfnt_when_present() {
-        let any = CJK_FONT_CANDIDATES.iter().any(|p| Path::new(p).is_file());
+        let any = cjk_font_candidates().iter().any(|p| p.is_file());
         match load_embeddable_font() {
             Some(bytes) => {
                 assert!(!bytes.starts_with(b"ttcf"), "TTC 剥离失败，仍是集合头");

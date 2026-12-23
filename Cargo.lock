@@ -1868,7 +1868,7 @@ dependencies = [
 [[package]]
 name = "docforge"
 version = "0.1.2"
-source = "git+https://github.com/dwdcth/docforge?rev=b592057498330e7241379f9011a89f2c4e226f8d#b592057498330e7241379f9011a89f2c4e226f8d"
+source = "git+https://github.com/dwdcth/docforge?rev=a97cfebbb52673cfe8667c0189aae44a832e7146#a97cfebbb52673cfe8667c0189aae44a832e7146"
 dependencies = [
  "base64 0.23.1",
  "chardetng",

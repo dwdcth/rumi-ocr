@@ -217,11 +217,14 @@ pub mod k {
     pub const STA_CAP_FAIL: &str = "sta.cap_fail";
     pub const STA_RECOGNIZE_DONE: &str = "sta.recognize_done";
     pub const STA_RECOGNIZE_FAIL: &str = "sta.recognize_fail";
+    #[cfg(test)]
     pub const STA_OCR_THREAD_LOST: &str = "sta.ocr_thread_lost";
     pub const STA_CLIP_READING: &str = "sta.clip_reading";
+    #[cfg(test)]
     pub const STA_CLIP_OK: &str = "sta.clip_ok";
     pub const STA_CLIP_LABEL: &str = "sta.clip_label";
     pub const STA_CLIP_FAIL: &str = "sta.clip_fail";
+    #[cfg(test)]
     pub const STA_CLIP_THREAD_LOST: &str = "sta.clip_thread_lost";
     /// 历史摘要的"无文本"兜底
     pub const STA_NO_TEXT: &str = "sta.no_text";
@@ -243,6 +246,7 @@ pub mod k {
     pub const ENG_BUSY: &str = "eng.busy";
     pub const ENG_ERROR: &str = "eng.error";
     /// 引擎预热线程意外退出
+    #[cfg(test)]
     pub const ENG_THREAD_LOST: &str = "eng.thread_lost";
     pub const ENG_CARD_INIT: &str = "eng.card_init";
     pub const ENGINE_RUNNING: &str = "eng.running";
@@ -258,6 +262,7 @@ pub mod k {
     pub const COPY_ROW_TIP: &str = "copy.row_tip";
     pub const LOCATE_TIP: &str = "locate.tip";
     pub const COPY_FAIL: &str = "copy.fail";
+    #[cfg(test)]
     pub const CROP_THREAD_LOST: &str = "crop.thread_lost";
 
     // ── 主界面杂项动态文案 ──
@@ -276,8 +281,10 @@ pub mod k {
     /// 取消（ESC / 选区过小）
     pub const PICKER_CANCEL: &str = "picker.cancel";
     /// 冻结帧编码 data-url 失败
+    #[cfg(test)]
     pub const PICKER_ENCODE_FAIL: &str = "picker.encode_fail";
     /// 冻结帧抓取线程意外退出
+    #[cfg(test)]
     pub const PICKER_THREAD_LOST: &str = "picker.thread_lost";
     /// 窗口选择列表标题
     pub const WINPICK_TITLE: &str = "winpick.title";
@@ -295,6 +302,7 @@ pub mod k {
     pub const BATCH_PICK_FOLDER: &str = "batch.pick_folder";
     pub const BATCH_STATUS_RUNNING: &str = "batch.status_running";
     pub const BATCH_STATUS_DONE: &str = "batch.status_done";
+    #[cfg(test)]
     pub const BATCH_THREAD_LOST: &str = "batch.thread_lost";
     pub const EXPORT_OK: &str = "batch.export_ok";
     pub const EXPORT_FAIL: &str = "batch.export_fail";
@@ -303,9 +311,11 @@ pub mod k {
     pub const QR_ERR_SCALE_RANGE: &str = "batch.qr_err_scale_range";
     pub const QR_GEN_OK: &str = "batch.qr_gen_ok";
     pub const QR_GEN_FAIL: &str = "batch.qr_gen_fail";
+    #[cfg(test)]
     pub const QR_THREAD_LOST: &str = "batch.qr_thread_lost";
     pub const QR_SAVE_OK: &str = "batch.qr_save_ok";
     pub const QR_SAVE_FAIL: &str = "batch.qr_save_fail";
+    #[cfg(test)]
     pub const QR_SAVE_BAD: &str = "batch.qr_save_bad";
     pub const QR_SAVE_STALE: &str = "batch.qr_save_stale";
 
@@ -317,6 +327,7 @@ pub mod k {
     pub const SET_ERR_HOTKEY: &str = "set.err_hotkey";
     pub const SET_WORKER_OK: &str = "set.worker_ok";
     pub const SET_WORKER_FAIL: &str = "set.worker_fail";
+    #[cfg(test)]
     pub const SET_THREAD_LOST: &str = "set.thread_lost";
     pub const SET_EFFECT_TIP: &str = "set.effect_tip";
 }

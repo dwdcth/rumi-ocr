@@ -33,7 +33,6 @@ pub(crate) mod tr {
     pub const FROM_AUTO: &str = "translate.from_auto";
     pub const TO: &str = "translate.to";
     pub const SWAP: &str = "translate.swap";
-    pub const MORE_LANGS: &str = "translate.more_langs";
     pub const COPY: &str = "translate.copy";
     pub const SOURCE_PH: &str = "translate.source_ph";
     pub const RESULT_PH: &str = "translate.result_ph";

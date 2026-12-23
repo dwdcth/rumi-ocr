@@ -268,20 +268,66 @@ pub fn filter_ignored_lines(pages: Vec<Vec<OcrLine>>, rules: &[String]) -> Vec<V
         .collect()
 }
 
+/// 导出双层可搜索 PDF 到指定路径（借用切片版，免 PNG 克隆）。
+pub fn export_dual_pdf_to_path_refs(
+    out_path: &Path,
+    pages: &[(&[u8], &[OcrLine])],
+    ignore_rules: &[String],
+) -> Result<DualLayerStats, String> {
+    if ignore_rules.is_empty() {
+        return rumi_ocr::dual_pdf::export_dual_layer_pdf_refs(
+            out_path,
+            pages,
+            rumi_ocr::dual_pdf::DEFAULT_DPI,
+        )
+        .map_err(|e| e.to_string());
+    }
+    let compiled: Vec<regex::Regex> = ignore_rules
+        .iter()
+        .filter_map(|r| regex::Regex::new(r.as_str()).ok())
+        .collect();
+    if compiled.is_empty() {
+        return rumi_ocr::dual_pdf::export_dual_layer_pdf_refs(
+            out_path,
+            pages,
+            rumi_ocr::dual_pdf::DEFAULT_DPI,
+        )
+        .map_err(|e| e.to_string());
+    }
+    let filtered: Vec<Vec<OcrLine>> = pages
+        .iter()
+        .map(|(_, lines)| {
+            lines
+                .iter()
+                .filter(|l| !compiled.iter().any(|re| re.is_match(&l.text)))
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let refs: Vec<(&[u8], &[OcrLine])> = pages
+        .iter()
+        .zip(&filtered)
+        .map(|((png, _), lines)| (*png, lines.as_slice()))
+        .collect();
+    rumi_ocr::dual_pdf::export_dual_layer_pdf_refs(
+        out_path,
+        &refs,
+        rumi_ocr::dual_pdf::DEFAULT_DPI,
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// 导出双层可搜索 PDF 到指定路径（自动按 `ignore_rules` 过滤隐形文字层）。
 pub fn export_dual_pdf_to_path(
     out_path: &Path,
     pages: &[(Vec<u8>, Vec<OcrLine>)],
     ignore_rules: &[String],
 ) -> Result<DualLayerStats, String> {
-    if ignore_rules.is_empty() {
-        return rumi_ocr::dual_pdf::export_dual_layer_pdf(out_path, pages)
-            .map_err(|e| e.to_string());
-    }
-    let (pngs, line_pages): (Vec<Vec<u8>>, Vec<Vec<OcrLine>>) = pages.iter().cloned().unzip();
-    let filtered = filter_ignored_lines(line_pages, ignore_rules);
-    let pairs: Vec<(Vec<u8>, Vec<OcrLine>)> = pngs.into_iter().zip(filtered).collect();
-    rumi_ocr::dual_pdf::export_dual_layer_pdf(out_path, &pairs).map_err(|e| e.to_string())
+    let refs: Vec<(&[u8], &[OcrLine])> = pages
+        .iter()
+        .map(|(png, lines)| (png.as_slice(), lines.as_slice()))
+        .collect();
+    export_dual_pdf_to_path_refs(out_path, &refs, ignore_rules)
 }
 
 /// 导出双层可搜索 PDF 到内存字节（借用切片版，免 PNG 克隆与临时文件读写）。

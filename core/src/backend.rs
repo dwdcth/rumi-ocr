@@ -434,49 +434,80 @@ impl RumiBackend {
         ignore_rules: &[String],
         ignore_regions: &[[f32; 4]],
     ) -> Result<(Vec<u8>, DualLayerStats), String> {
-        let frames = rumi_ocr::load_pdf_bytes(pdf_bytes.to_vec()).map_err(|e| e.to_string())?;
         let st = self.load_settings();
         let regions = if !ignore_regions.is_empty() {
             ignore_regions
         } else {
             &st.ignore_regions
         };
-        let mut pages = Vec::with_capacity(frames.len());
-        if matches!(st.engine_choice(), EngineChoice::Native) {
-            for chunk in frames.chunks(4) {
-                let masked: Vec<Option<RgbaImage>> = chunk
-                    .iter()
-                    .map(|frame| {
-                        if regions.is_empty() {
-                            None
-                        } else {
-                            let mut m = frame.clone();
-                            let (w, h) = m.dimensions();
-                            pipeline::apply_ignore_regions_rgba(m.as_mut(), w, h, regions);
-                            Some(m)
-                        }
-                    })
-                    .collect();
-                let refs: Vec<&RgbaImage> = chunk
-                    .iter()
-                    .zip(&masked)
-                    .map(|(orig, m)| m.as_ref().unwrap_or(orig))
-                    .collect();
-                let batch_raw = OcrEngine::global()
-                    .recognize_many_refs(&refs)
-                    .map_err(|e| e.to_string())?;
-                for (frame, raw) in chunk.iter().zip(batch_raw) {
-                    let png = pipeline::frame_to_png(frame)?;
-                    pages.push((png, raw));
+        let is_native = matches!(st.engine_choice(), EngineChoice::Native);
+        let mut pages = Vec::new();
+        let mut inner_err: Option<String> = None;
+
+        let render_res = rumi_ocr::for_each_pdf_batch_bytes(
+            pdf_bytes.to_vec(),
+            4,
+            |_start, total, chunk| {
+                if pages.capacity() == 0 {
+                    pages.reserve(total);
                 }
-            }
-        } else {
-            for frame in &frames {
-                let (raw, _) =
-                    self.recognize_raw_rgba_with_settings(frame, &st, Some(false), ignore_regions)?;
-                let png = pipeline::frame_to_png(frame)?;
-                pages.push((png, raw));
-            }
+                if is_native {
+                    let masked: Vec<Option<RgbaImage>> = chunk
+                        .iter()
+                        .map(|frame| {
+                            if regions.is_empty() {
+                                None
+                            } else {
+                                let mut m = frame.clone();
+                                let (w, h) = m.dimensions();
+                                pipeline::apply_ignore_regions_rgba(m.as_mut(), w, h, regions);
+                                Some(m)
+                            }
+                        })
+                        .collect();
+                    let refs: Vec<&RgbaImage> = chunk
+                        .iter()
+                        .zip(&masked)
+                        .map(|(orig, m)| m.as_ref().unwrap_or(orig))
+                        .collect();
+                    let batch_raw = OcrEngine::global()
+                        .recognize_many_refs(&refs)
+                        .map_err(|e| {
+                            inner_err = Some(e.to_string());
+                            e
+                        })?;
+                    for (frame, raw) in chunk.iter().zip(batch_raw) {
+                        let png = pipeline::frame_to_png(frame).map_err(|e| {
+                            inner_err = Some(e.clone());
+                            rumi_ocr::OcrError::Pdf(e)
+                        })?;
+                        pages.push((png, raw));
+                    }
+                } else {
+                    for frame in &chunk {
+                        let (raw, _) = self
+                            .recognize_raw_rgba_with_settings(
+                                frame,
+                                &st,
+                                Some(false),
+                                ignore_regions,
+                            )
+                            .map_err(|e| {
+                                inner_err = Some(e.clone());
+                                rumi_ocr::OcrError::Pdf(e)
+                            })?;
+                        let png = pipeline::frame_to_png(frame).map_err(|e| {
+                            inner_err = Some(e.clone());
+                            rumi_ocr::OcrError::Pdf(e)
+                        })?;
+                        pages.push((png, raw));
+                    }
+                }
+                Ok(())
+            },
+        );
+        if let Err(e) = render_res {
+            return Err(inner_err.unwrap_or_else(|| e.to_string()));
         }
         pipeline::export_dual_pdf_bytes(&pages, ignore_rules)
     }
