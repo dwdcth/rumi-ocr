@@ -150,10 +150,16 @@ struct Loaded {
     nllb: bool,
 }
 
+struct EngineStateInner {
+    models: HashMap<String, Arc<Loaded>>,
+    /// `(from, to)` → `map_key`，避免每次批翻译重复读 `manifest.json` / `read_dir`。
+    routes: HashMap<(String, String), String>,
+}
+
 pub struct OfflineEngine {
     models_dir: PathBuf,
     compute: Compute,
-    inner: Mutex<HashMap<String, Arc<Loaded>>>,
+    inner: Mutex<EngineStateInner>,
 }
 
 impl OfflineEngine {
@@ -161,7 +167,10 @@ impl OfflineEngine {
         OfflineEngine {
             models_dir,
             compute,
-            inner: Mutex::new(HashMap::new()),
+            inner: Mutex::new(EngineStateInner {
+                models: HashMap::new(),
+                routes: HashMap::new(),
+            }),
         }
     }
 
@@ -257,6 +266,15 @@ impl OfflineEngine {
     /// 按需加载（内部持锁）。锁只护 map：模型加载是重活，在锁外进行，
     /// 完成后二次持锁插入（双检——并发时复用先到者，丢弃重复实例）。
     fn load(&self, from: &str, to: &str) -> Result<Arc<Loaded>, EngineError> {
+        let route_key = (from.to_string(), to.to_string());
+        {
+            let inner = self.inner_lock();
+            if let Some(map_key) = inner.routes.get(&route_key)
+                && let Some(hit) = inner.models.get(map_key)
+            {
+                return Ok(Arc::clone(hit));
+            }
+        }
         let (map_key, model_dir) = match resolve_dir(&self.models_dir, from, to) {
             Resolution::RegistryFound { key, dir } => (key, dir),
             Resolution::ImportedFound { dir } => (
@@ -287,8 +305,12 @@ impl OfflineEngine {
         // NLLB 家族判定：registry nllb 条目，或手摆目录的 manifest kind=="nllb"
         let nllb = map_key == NLLB_KEY
             || read_manifest(&model_dir).map(|m| m.kind == "nllb").unwrap_or(false);
-        if let Some(hit) = self.map().get(&map_key).cloned() {
-            return Ok(hit);
+        {
+            let mut inner = self.inner_lock();
+            inner.routes.insert(route_key, map_key.clone());
+            if let Some(hit) = inner.models.get(&map_key).cloned() {
+                return Ok(hit);
+            }
         }
         // 字段名以 ct2rs 0.9 实际 API 为准（规格草稿的 inter/intra_threads、
         // Int8/Float32 拼写与 0.9.22 不一致，见模块注释与回报）
@@ -323,11 +345,11 @@ impl OfflineEngine {
             last_used: Mutex::new(now),
             nllb,
         });
-        let mut map = self.map();
-        if let Some(hit) = map.get(&map_key) {
+        let mut inner = self.inner_lock();
+        if let Some(hit) = inner.models.get(&map_key) {
             return Ok(Arc::clone(hit));
         }
-        map.insert(map_key, Arc::clone(&loaded));
+        inner.models.insert(map_key, Arc::clone(&loaded));
         Ok(loaded)
     }
 
@@ -336,6 +358,7 @@ impl OfflineEngine {
     /// （NLLB 条目 from/to 恒为 "*"，UI 按 kind 自行渲染多语言文案）；
     /// 导入包按 manifest 实际 from/to，bytes = 目录文件总大小。
     pub fn installed(&self) -> Vec<InstalledInfo> {
+        self.inner_lock().routes.clear();
         let mut out = Vec::new();
         let Ok(entries) = std::fs::read_dir(&self.models_dir) else {
             return out;
@@ -387,26 +410,34 @@ impl OfflineEngine {
     pub fn unload_idle(&self, idle: Duration) {
         let now = Instant::now();
         let last_used = |l: &Loaded| *l.last_used.lock().unwrap_or_else(|p| p.into_inner());
-        self.map()
+        let mut inner = self.inner_lock();
+        let before = inner.models.len();
+        inner
+            .models
             .retain(|_, l| !is_idle(l.loaded_at, last_used(l), idle, now));
+        if inner.models.len() != before {
+            inner.routes.clear();
+        }
     }
 
     /// 从缓存摘除指定 key（NLLB 用 "nllb_600m"）；正在翻译中的调用持有
     /// [`Arc`] 不受影响。返回是否确实摘除（本就没载入 → false，删除目录前
     /// 先调它即可，无需判存在）。
     pub fn unload_key(&self, key: &str) -> bool {
-        self.map().remove(key).is_some()
+        let mut inner = self.inner_lock();
+        inner.routes.clear();
+        inner.models.remove(key).is_some()
     }
 
-    /// 取 map（锁中毒时取回内部数据继续用——持锁线程 panic 不该永久废掉引擎）。
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Loaded>>> {
+    /// 取内部状态（锁中毒时取回内部数据继续用）。
+    fn inner_lock(&self) -> std::sync::MutexGuard<'_, EngineStateInner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// 翻译成功后刷新 last_used（条目刚被 unload_idle 删掉则忽略）。
     fn touch(&self, loaded: &Arc<Loaded>) {
-        let mut map = self.map();
-        for entry in map.values_mut() {
+        let mut inner = self.inner_lock();
+        for entry in inner.models.values_mut() {
             if Arc::ptr_eq(entry, loaded) {
                 *entry.last_used.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
                 break;

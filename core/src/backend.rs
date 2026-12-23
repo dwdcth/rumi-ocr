@@ -24,6 +24,7 @@ pub struct RumiBackend {
     plugins: PluginRuntime,
     pub started: Instant,
     structured_warm: AtomicBool,
+    settings_cache: std::sync::Mutex<Option<(Option<(std::time::SystemTime, u64)>, Settings)>>,
 }
 
 impl RumiBackend {
@@ -35,6 +36,7 @@ impl RumiBackend {
             plugins: PluginRuntime::new(plugins_dir, python),
             started: Instant::now(),
             structured_warm: AtomicBool::new(false),
+            settings_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -52,12 +54,33 @@ impl RumiBackend {
         &self.plugins
     }
 
+    fn config_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
+        let meta = std::fs::metadata(&self.config_path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
     pub fn load_settings(&self) -> Settings {
-        settings::load_from(&self.config_path).0
+        let stamp = self.config_stamp();
+        if let Ok(guard) = self.settings_cache.lock()
+            && let Some((cached_stamp, cached)) = guard.as_ref()
+            && *cached_stamp == stamp
+        {
+            return cached.clone();
+        }
+        let fresh = settings::load_from(&self.config_path).0;
+        if let Ok(mut guard) = self.settings_cache.lock() {
+            *guard = Some((stamp, fresh.clone()));
+        }
+        fresh
     }
 
     pub fn save_settings(&self, s: &Settings) -> Result<(), String> {
-        settings::save_to(&self.config_path, s)
+        settings::save_to(&self.config_path, s)?;
+        let stamp = self.config_stamp();
+        if let Ok(mut guard) = self.settings_cache.lock() {
+            *guard = Some((stamp, s.clone()));
+        }
+        Ok(())
     }
 
     pub fn update_settings(
@@ -160,31 +183,37 @@ impl RumiBackend {
         formula_override: Option<bool>,
         extra_ignore_regions: &[[f32; 4]],
     ) -> Result<(Vec<OcrLine>, ProcKind), String> {
-        let mut masked = img.clone();
-        let (w, h) = masked.dimensions();
-        if !extra_ignore_regions.is_empty() {
-            pipeline::apply_ignore_regions_rgba(masked.as_mut(), w, h, extra_ignore_regions);
+        let regions = if !extra_ignore_regions.is_empty() {
+            extra_ignore_regions
         } else {
-            pipeline::apply_ignore_regions_rgba(masked.as_mut(), w, h, &st.ignore_regions);
-        }
+            &st.ignore_regions
+        };
+        let target: std::borrow::Cow<'_, RgbaImage> = if regions.is_empty() {
+            std::borrow::Cow::Borrowed(img)
+        } else {
+            let mut masked = img.clone();
+            let (w, h) = masked.dimensions();
+            pipeline::apply_ignore_regions_rgba(masked.as_mut(), w, h, regions);
+            std::borrow::Cow::Owned(masked)
+        };
 
         let use_formula = formula_override.unwrap_or(st.formula_mode);
         match st.engine_choice() {
             EngineChoice::Native if use_formula => {
                 let raw = OcrEngine::global()
-                    .recognize_structured(&masked)
+                    .recognize_structured(&target)
                     .map_err(|e| e.to_string())?;
                 self.structured_warm.store(true, Ordering::Relaxed);
                 Ok((raw, ProcKind::Structured))
             }
             EngineChoice::Native => {
                 let raw = OcrEngine::global()
-                    .recognize(&masked)
+                    .recognize(&target)
                     .map_err(|e| e.to_string())?;
                 Ok((raw, ProcKind::Normal))
             }
             EngineChoice::Plugin(name) => {
-                let png = pipeline::frame_to_png(&masked)?;
+                let png = pipeline::frame_to_png(&target)?;
                 let lines = self.plugins.run_bytes_recognize(&name, st, &png)?;
                 let raw = lines
                     .into_iter()
@@ -351,18 +380,23 @@ impl RumiBackend {
             flat_raw.extend(raw_page);
         }
 
-        // 若为单页或整体导出保持与既有 UmiLine 扁平响应一致
-        let (lines, flat_ignored, flat_bad) =
-            pipeline::apply_postprocess(&flat_raw, proc_kind, opts.layout, &opts.ignore);
-        let final_ignored = if page_results.is_empty() {
-            total_ignored
+        // 单页 PDF 直接复用逐页后处理结果，省去二次 postprocess。
+        let (lines, final_ignored, final_bad) = if page_results.len() == 1 {
+            (page_results[0].lines.clone(), total_ignored, bad_regex_all)
         } else {
-            flat_ignored
-        };
-        let final_bad = if flat_bad.is_empty() {
-            bad_regex_all
-        } else {
-            flat_bad
+            let (flat_lines, flat_ignored, flat_bad) =
+                pipeline::apply_postprocess(&flat_raw, proc_kind, opts.layout, &opts.ignore);
+            let ignored = if page_results.is_empty() {
+                total_ignored
+            } else {
+                flat_ignored
+            };
+            let bad = if flat_bad.is_empty() {
+                bad_regex_all
+            } else {
+                flat_bad
+            };
+            (flat_lines, ignored, bad)
         };
 
         Ok(OcrOutcome {
@@ -382,11 +416,16 @@ impl RumiBackend {
         pages: &[(Vec<u8>, Vec<UmiLine>)],
         ignore_rules: &[String],
     ) -> Result<(Vec<u8>, DualLayerStats), String> {
-        let converted: Vec<(Vec<u8>, Vec<OcrLine>)> = pages
+        let converted_lines: Vec<Vec<OcrLine>> = pages
             .iter()
-            .map(|(png, lines)| (png.clone(), lines.iter().cloned().map(Into::into).collect()))
+            .map(|(_, lines)| lines.iter().cloned().map(Into::into).collect())
             .collect();
-        pipeline::export_dual_pdf_bytes(&converted, ignore_rules)
+        let refs: Vec<(&[u8], &[OcrLine])> = pages
+            .iter()
+            .zip(&converted_lines)
+            .map(|((png, _), lines)| (png.as_slice(), lines.as_slice()))
+            .collect();
+        pipeline::export_dual_pdf_bytes_refs(&refs, ignore_rules)
     }
 
     pub fn export_dual_pdf_from_pdf_bytes(
@@ -395,16 +434,49 @@ impl RumiBackend {
         ignore_rules: &[String],
         ignore_regions: &[[f32; 4]],
     ) -> Result<(Vec<u8>, DualLayerStats), String> {
-        let tmp = TempFileGuard::new("rumi-dual-src", "pdf");
-        std::fs::write(tmp.path(), pdf_bytes).map_err(|e| format!("写临时 PDF 失败：{e}"))?;
-        let frames = rumi_ocr::load_pdf(tmp.path()).map_err(|e| e.to_string())?;
+        let frames = rumi_ocr::load_pdf_bytes(pdf_bytes.to_vec()).map_err(|e| e.to_string())?;
         let st = self.load_settings();
+        let regions = if !ignore_regions.is_empty() {
+            ignore_regions
+        } else {
+            &st.ignore_regions
+        };
         let mut pages = Vec::with_capacity(frames.len());
-        for frame in &frames {
-            let (raw, _) =
-                self.recognize_raw_rgba_with_settings(frame, &st, Some(false), ignore_regions)?;
-            let png = pipeline::frame_to_png(frame)?;
-            pages.push((png, raw));
+        if matches!(st.engine_choice(), EngineChoice::Native) {
+            for chunk in frames.chunks(4) {
+                let masked: Vec<Option<RgbaImage>> = chunk
+                    .iter()
+                    .map(|frame| {
+                        if regions.is_empty() {
+                            None
+                        } else {
+                            let mut m = frame.clone();
+                            let (w, h) = m.dimensions();
+                            pipeline::apply_ignore_regions_rgba(m.as_mut(), w, h, regions);
+                            Some(m)
+                        }
+                    })
+                    .collect();
+                let refs: Vec<&RgbaImage> = chunk
+                    .iter()
+                    .zip(&masked)
+                    .map(|(orig, m)| m.as_ref().unwrap_or(orig))
+                    .collect();
+                let batch_raw = OcrEngine::global()
+                    .recognize_many_refs(&refs)
+                    .map_err(|e| e.to_string())?;
+                for (frame, raw) in chunk.iter().zip(batch_raw) {
+                    let png = pipeline::frame_to_png(frame)?;
+                    pages.push((png, raw));
+                }
+            }
+        } else {
+            for frame in &frames {
+                let (raw, _) =
+                    self.recognize_raw_rgba_with_settings(frame, &st, Some(false), ignore_regions)?;
+                let png = pipeline::frame_to_png(frame)?;
+                pages.push((png, raw));
+            }
         }
         pipeline::export_dual_pdf_bytes(&pages, ignore_rules)
     }

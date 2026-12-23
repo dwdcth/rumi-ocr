@@ -7,7 +7,7 @@ use image::GenericImageView;
 pub fn png_file_to_frame(path: &str) -> Result<Frame> {
     let img = image::open(path).map_err(|e| Error::Backend(format!("解码 {path}: {e}")))?;
     let (width, height) = img.dimensions();
-    let rgba = img.to_rgba8().into_raw();
+    let rgba = img.into_rgba8().into_raw();
     Ok(Frame { rgba, width, height })
 }
 

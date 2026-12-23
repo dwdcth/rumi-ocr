@@ -100,8 +100,23 @@ pub fn postprocess(lines: &[OcrLine], layout: Layout, rules: &PostRules) -> Proc
     Processed { texts, ignored, bad_regex, groups }
 }
 
-/// 编译忽略正则：失败项与其余正则分离（跳过 + 上报，不整体失败）。
+/// 编译忽略正则：缓存最近一组规则，避免多页 PDF 每页重复编译 Regex。
 fn compile_rules(rules: &PostRules) -> (Vec<Regex>, Vec<String>) {
+    use std::sync::{Mutex, OnceLock};
+
+    type Cache = (Vec<String>, Vec<Regex>, Vec<String>);
+    static CACHE: OnceLock<Mutex<Option<Cache>>> = OnceLock::new();
+
+    if rules.ignore_regex.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((pats, ok, bad)) = guard.as_ref()
+        && pats.as_slice() == rules.ignore_regex.as_slice()
+    {
+        return (ok.clone(), bad.clone());
+    }
     let mut ok = Vec::new();
     let mut bad = Vec::new();
     for pat in &rules.ignore_regex {
@@ -109,6 +124,9 @@ fn compile_rules(rules: &PostRules) -> (Vec<Regex>, Vec<String>) {
             Ok(re) => ok.push(re),
             Err(_) => bad.push(pat.clone()),
         }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((rules.ignore_regex.clone(), ok.clone(), bad.clone()));
     }
     (ok, bad)
 }

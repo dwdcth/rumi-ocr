@@ -204,9 +204,14 @@ async fn api_ocr(
         return resp;
     }
 
-    let parsed: OcrBody = match serde_json::from_slice(&body) {
-        Ok(b) => b,
-        Err(e) => return umi_error(format!("请求体不是合法 JSON：{e}")),
+    let parsed: OcrBody = match tokio::task::spawn_blocking(move || {
+        serde_json::from_slice::<OcrBody>(&body)
+    })
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return umi_error(format!("请求体不是合法 JSON：{e}")),
+        Err(e) => return umi_error(format!("请求体解析任务失败：{e}")),
     };
     let input = if let Some(b64) = parsed.base64.filter(|s| !s.trim().is_empty()) {
         OcrInput::Base64(b64)
@@ -337,9 +342,14 @@ async fn api_pdf_dual(
         return resp;
     }
 
-    let parsed: DualPdfBody = match serde_json::from_slice(&body) {
-        Ok(b) => b,
-        Err(e) => return bad_request(format!("请求体不是合法 JSON：{e}")),
+    let parsed: DualPdfBody = match tokio::task::spawn_blocking(move || {
+        serde_json::from_slice::<DualPdfBody>(&body)
+    })
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return bad_request(format!("请求体不是合法 JSON：{e}")),
+        Err(e) => return bad_request(format!("请求体解析任务失败：{e}")),
     };
     if parsed.ignore_regions.len() > MAX_IGNORE_REGIONS {
         return bad_request(format!("ignore_regions 最多 {MAX_IGNORE_REGIONS} 个"));
@@ -422,9 +432,14 @@ async fn api_qr_scan(
         return resp;
     }
 
-    let parsed: QrScanBody = match serde_json::from_slice(&body) {
-        Ok(b) => b,
-        Err(e) => return umi_error(format!("请求体不是合法 JSON：{e}")),
+    let parsed: QrScanBody = match tokio::task::spawn_blocking(move || {
+        serde_json::from_slice::<QrScanBody>(&body)
+    })
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return umi_error(format!("请求体不是合法 JSON：{e}")),
+        Err(e) => return umi_error(format!("请求体解析任务失败：{e}")),
     };
     let backend = st.rec.backend().clone();
     match tokio::task::spawn_blocking(move || {
@@ -555,55 +570,61 @@ async fn api_settings_set(
         .engine
         .as_deref()
         .is_some_and(|e| e.trim() == "native");
-    let res = st.rec.backend().update_settings(|s| {
-        if let Some(e) = patch.engine {
-            s.engine = e.trim().to_string();
-        }
-        if let Some(l) = patch.layout {
-            s.layout = l;
-        }
-        if let Some(r) = patch.ignore_rules {
-            s.ignore_rules = r
-                .into_iter()
-                .map(|x| x.trim().to_string())
-                .filter(|x| !x.is_empty())
-                .collect();
-        }
-        if let Some(regs) = patch.ignore_regions {
-            s.ignore_regions = regs;
-        }
-        if let Some(fm) = patch.formula_mode {
-            s.formula_mode = fm;
-        }
-        if let Some(lang) = patch.lang {
-            s.lang = lang;
-        }
-        if let Some(theme) = patch.theme
-            && (theme == "light" || theme == "dark")
-        {
-            s.theme = theme;
-        }
-        if let Some(tr) = patch.translate {
-            if let Some(v) = tr.engine { s.translate.engine = v; }
-            if let Some(v) = tr.compute { s.translate.compute = v; }
-            if let Some(v) = tr.polish { s.translate.polish = v; }
-            if let Some(v) = tr.auto_ocr { s.translate.auto_ocr = v; }
-            if let Some(v) = tr.last_from { s.translate.last_from = v; }
-            if let Some(v) = tr.last_to { s.translate.last_to = v; }
-            if let Some(v) = tr.doc_layout { s.translate.doc_layout = v; }
-            if let Some(v) = tr.deepl_api_key { s.translate.deepl_api_key = v; }
-            if let Some(v) = tr.deepl_pro { s.translate.deepl_pro = v; }
-            if let Some(v) = tr.deeplx_url { s.translate.deeplx_url = v; }
-            if let Some(v) = tr.openai_base_url { s.translate.openai_base_url = v; }
-            if let Some(v) = tr.openai_api_key { s.translate.openai_api_key = v; }
-            if let Some(v) = tr.openai_model { s.translate.openai_model = v; }
-            if let Some(v) = tr.glossary { s.translate.glossary = v; }
-            if let Some(v) = tr.mirror_argos { s.translate.mirror_argos = v; }
-            if let Some(v) = tr.mirror_hf { s.translate.mirror_hf = v; }
-            if let Some(v) = tr.mirror_github { s.translate.mirror_github = v; }
-        }
-        Ok(())
-    });
+    let be_save = st.rec.backend().clone();
+    let res = tokio::task::spawn_blocking(move || {
+        be_save.update_settings(|s| {
+            if let Some(e) = patch.engine {
+                s.engine = e.trim().to_string();
+            }
+            if let Some(l) = patch.layout {
+                s.layout = l;
+            }
+            if let Some(r) = patch.ignore_rules {
+                s.ignore_rules = r
+                    .into_iter()
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+            }
+            if let Some(regs) = patch.ignore_regions {
+                s.ignore_regions = regs;
+            }
+            if let Some(fm) = patch.formula_mode {
+                s.formula_mode = fm;
+            }
+            if let Some(lang) = patch.lang {
+                s.lang = lang;
+            }
+            if let Some(theme) = patch.theme
+                && (theme == "light" || theme == "dark")
+            {
+                s.theme = theme;
+            }
+            if let Some(tr) = patch.translate {
+                if let Some(v) = tr.engine { s.translate.engine = v; }
+                if let Some(v) = tr.compute { s.translate.compute = v; }
+                if let Some(v) = tr.polish { s.translate.polish = v; }
+                if let Some(v) = tr.auto_ocr { s.translate.auto_ocr = v; }
+                if let Some(v) = tr.last_from { s.translate.last_from = v; }
+                if let Some(v) = tr.last_to { s.translate.last_to = v; }
+                if let Some(v) = tr.doc_layout { s.translate.doc_layout = v; }
+                if let Some(v) = tr.deepl_api_key { s.translate.deepl_api_key = v; }
+                if let Some(v) = tr.deepl_pro { s.translate.deepl_pro = v; }
+                if let Some(v) = tr.deeplx_url { s.translate.deeplx_url = v; }
+                if let Some(v) = tr.openai_base_url { s.translate.openai_base_url = v; }
+                if let Some(v) = tr.openai_api_key { s.translate.openai_api_key = v; }
+                if let Some(v) = tr.openai_model { s.translate.openai_model = v; }
+                if let Some(v) = tr.glossary { s.translate.glossary = v; }
+                if let Some(v) = tr.mirror_argos { s.translate.mirror_argos = v; }
+                if let Some(v) = tr.mirror_hf { s.translate.mirror_hf = v; }
+                if let Some(v) = tr.mirror_github { s.translate.mirror_github = v; }
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("保存设置任务失败：{e}"))
+    .and_then(|r| r);
 
     match res {
         Ok(updated) => {
@@ -632,14 +653,25 @@ async fn api_plugins_list(
     if let Some(resp) = check_auth(&st, &q, &headers) {
         return resp;
     }
-    let backend = st.rec.backend();
-    Json(json!({
-        "code": 100,
-        "engine": backend.engine_now().label(),
-        "active_worker_pid": backend.active_worker_pid(),
-        "plugins": backend.list_plugins(),
-    }))
-    .into_response()
+    let backend = st.rec.backend().clone();
+    match tokio::task::spawn_blocking(move || {
+        (
+            backend.engine_now().label(),
+            backend.active_worker_pid(),
+            backend.list_plugins(),
+        )
+    })
+    .await
+    {
+        Ok((engine, pid, plugins)) => Json(json!({
+            "code": 100,
+            "engine": engine,
+            "active_worker_pid": pid,
+            "plugins": plugins,
+        }))
+        .into_response(),
+        Err(e) => umi_error(format!("读取插件列表失败：{e}")),
+    }
 }
 
 async fn api_plugins_native(
@@ -769,7 +801,9 @@ async fn api_logs(
         .get("download")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     if download {
-        let text = rumi_core::logger::read_all();
+        let text = tokio::task::spawn_blocking(rumi_core::logger::read_all)
+            .await
+            .unwrap_or_default();
         let mut resp = (StatusCode::OK, text).into_response();
         let h = resp.headers_mut();
         h.insert(
@@ -788,10 +822,18 @@ async fn api_logs(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(DEFAULT_LOG_TAIL)
         .clamp(1, MAX_LOG_TAIL);
+    let (path_str, text) = tokio::task::spawn_blocking(move || {
+        (
+            rumi_core::logger::log_path().display().to_string(),
+            rumi_core::logger::tail(max_bytes),
+        )
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({
         "code": 100,
-        "path": rumi_core::logger::log_path().display().to_string(),
-        "text": rumi_core::logger::tail(max_bytes),
+        "path": path_str,
+        "text": text,
     }))
     .into_response()
 }
@@ -1104,13 +1146,17 @@ async fn api_translate_doc_upload(
         strategy: Option<String>,
         polish: Option<bool>,
     }
-    let b: UploadDocBody = match serde_json::from_slice(&body) {
-        Ok(b) => b,
-        Err(e) => return translate_error(StatusCode::BAD_REQUEST, format!("请求体不是合法 JSON：{e}")),
-    };
-    let bytes = match pipeline::decode_base64_payload(&b.base64) {
-        Ok(v) => v,
-        Err(e) => return translate_error(StatusCode::BAD_REQUEST, e),
+    let (b, bytes) = match tokio::task::spawn_blocking(move || -> Result<(UploadDocBody, Vec<u8>), String> {
+        let b: UploadDocBody =
+            serde_json::from_slice(&body).map_err(|e| format!("请求体不是合法 JSON：{e}"))?;
+        let bytes = pipeline::decode_base64_payload(&b.base64)?;
+        Ok((b, bytes))
+    })
+    .await
+    {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(msg)) => return translate_error(StatusCode::BAD_REQUEST, msg),
+        Err(e) => return translate_error(StatusCode::BAD_REQUEST, format!("解析上传请求失败：{e}")),
     };
     let tr_cfg = st.rec.backend().load_settings().translate;
     let engine_name = b.engine.unwrap_or_else(|| "offline".to_string());

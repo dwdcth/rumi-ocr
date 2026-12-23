@@ -363,9 +363,12 @@ pub fn translate_document(
     // 槽位取译文（running_merged 口径不变）。
     let mut pending_slots: std::collections::HashMap<&str, usize> =
         std::collections::HashMap::new();
-    // 批内重复的 running 文本（单元下标, 首现槽位）——首现槽位所在批完成时
-    // 统一回填（session 路径译文不驻留 texts_out，只能在产出点消费）
-    let mut batch_refs: Vec<(usize, usize)> = Vec::new();
+    // 批内重复的 running 文本：首现槽位 -> 重复单元下标列表，首现批完成时 O(1) 取用
+    let mut batch_refs: std::collections::HashMap<usize, Vec<usize>> =
+        std::collections::HashMap::new();
+    let mut cache_dirty = false;
+    let mut batches_since_save = 0usize;
+    let mut last_cache_save = std::time::Instant::now();
     for (idx, unit) in units.iter().enumerate() {
         chars += unit.text.chars().count();
         // 单元实际源语言：auto 时取块级检测结果（whatlang ISO 639-3 码）转
@@ -424,7 +427,7 @@ pub fn translate_document(
                 // 批内重复的 running 文本（memo 未填的后续页眉）：挂首现
                 // 槽位，翻完取用——同文本只送批一次
                 running_merged += 1;
-                batch_refs.push((idx, slot));
+                batch_refs.entry(slot).or_default().push(idx);
                 String::new() // 占位，阶段二统一回填
             } else {
                 pending_slots.insert(unit.text.as_str(), pending.len());
@@ -506,9 +509,14 @@ pub fn translate_document(
                                 format!("单元 {} 翻译失败：{}", units[pending[chunk[0]]].id, e)
                             })?
                     }
+                    crate::Engine::DeepL { .. } | crate::Engine::Microsoft => {
+                        // DeepL / Microsoft 原生支持单次 HTTP JSON 批量翻译，省去逐单元往返。
+                        crate::translate(&batch, &from_g, &opts.to, &engine, opts.polish).map_err(
+                            |e| format!("单元 {} 翻译失败：{}", units[pending[chunk[0]]].id, e),
+                        )?
+                    }
                     _ => {
-                        // 在线逐条：错误定位逐单元（与旧循环逐字一致）；from
-                        // 用单元实际值（固定模式 == opts.from，行为不变）
+                        // Google / DeepLX / OpenAI（避免按 `\n` 拆分破坏多行单元）维持逐单元调用。
                         let mut outs = Vec::with_capacity(chunk.len());
                         for &i in chunk {
                             let ui = pending[i];
@@ -548,6 +556,7 @@ pub fn translate_document(
                             opts.polish,
                             tr,
                         );
+                        cache_dirty = true;
                     }
                     // running 首现翻完记入 memo（后续同文本页复用；批内重复已在
                     // 预扫挂槽位，不重复进批）
@@ -555,30 +564,32 @@ pub fn translate_document(
                         running_memo.insert(units[ui].text.clone(), tr.clone());
                     }
                 }
-                // 批内重复 running 文本（预扫挂起的 (重复单元, 首现槽位)）：
-                // 首现落在本批的此刻取同译文回填/入会话。同文本必同键同组，
-                // 槽位恰在本批被消费一次；session 路径没有 texts_out 可事后
-                // 回填，统一挪到译文产出点（全量路径结果等价，只是提前）
-                let mut unmatched_refs = Vec::new();
-                for (dup_idx, slot) in batch_refs.drain(..) {
-                    match chunk.iter().position(|&s| s == slot) {
-                        Some(pos) => {
-                            let tr = &outs[pos];
+                // 批内重复 running 文本：按首现槽位 O(1) 弹出回填/入会话
+                for (pos, &s) in chunk.iter().enumerate() {
+                    if let Some(dups) = batch_refs.remove(&s) {
+                        let tr = &outs[pos];
+                        for dup_idx in dups {
                             match session.as_mut() {
-                                Some(s) => {
-                                    s.push(&units[dup_idx].id, tr)
+                                Some(sess) => {
+                                    sess.push(&units[dup_idx].id, tr)
                                         .map_err(|e| format!("回写会话失败：{e}"))?;
                                 }
                                 None => texts_out[dup_idx] = tr.clone(),
                             }
                         }
-                        None => unmatched_refs.push((dup_idx, slot)),
                     }
                 }
-                batch_refs = unmatched_refs;
-                // 断点续翻：每批边界落盘一次（崩溃最多丢一批）
-                if let Some(c) = cache.as_ref() {
+                // 断点续翻节流落盘：每 8 批或距上次落盘 ≥ 5s 时写入（大幅降低写放大）
+                batches_since_save += 1;
+                if cache_dirty
+                    && (batches_since_save >= 8
+                        || last_cache_save.elapsed() >= std::time::Duration::from_secs(5))
+                    && let Some(c) = cache.as_ref()
+                {
                     c.save();
+                    cache_dirty = false;
+                    batches_since_save = 0;
+                    last_cache_save = std::time::Instant::now();
                 }
                 // 进度回调：每批完成一次（done 含预扫已分流单元——进度是"处理
                 // 进度"不是"翻译成本"，粒度从逐条变 16 条一跳，节流语义不变）；
@@ -598,9 +609,10 @@ pub fn translate_document(
         let last_chapter = units.last().and_then(|u| u.chapter.as_deref());
         cb(total, total, last_chapter);
     }
-    // 收尾落盘（全命中时是同内容覆写，幂等无害；缺了这步不满一批的中断前
-    // 进度会全丢）
-    if let Some(c) = cache.as_ref() {
+    // 收尾落盘：仅当本轮产生新缓存条目时写盘（全命中零写入）
+    if cache_dirty
+        && let Some(c) = cache.as_ref()
+    {
         c.save();
     }
     // PageAlt 的格式支持面：markdown 页级交替（docforge@6a1e183 起）、
@@ -759,18 +771,37 @@ fn page_alternating_markdown(
     doc: &docforge::Document,
     translated: &[docforge::emit::TranslationPair],
 ) -> String {
+    // 预按页键分桶（`p{page_name}-...`），避免 O(P²) 文档克隆与 O(P×U) HashMap 重建。
+    let mut by_page: std::collections::HashMap<&str, Vec<docforge::emit::TranslationPair>> =
+        std::collections::HashMap::new();
+    for pair in translated {
+        if let Some(rest) = pair.id.strip_prefix('p')
+            && let Some((page_key, _)) = rest.rsplit_once("-b")
+        {
+            by_page.entry(page_key).or_default().push(pair.clone());
+        }
+    }
     let mut pages: Vec<String> = Vec::with_capacity(doc.pages.len());
     for (idx, page) in doc.pages.iter().enumerate() {
-        let mut single = doc.clone();
-        single.pages = vec![page.clone()];
-        // 无名页补页序为 name，保持 id 锚点与全量文档一致（见函数文档）
-        if single.pages[0].name.is_none() {
-            single.pages[0].name = Some(idx.to_string());
-        }
+        let mut p = page.clone();
+        // 无名页补页序为 name，保持 id 锚点与全量文档一致
+        let idx_str;
+        let page_key = if let Some(name) = page.name.as_deref() {
+            name
+        } else {
+            idx_str = idx.to_string();
+            p.name = Some(idx_str.clone());
+            idx_str.as_str()
+        };
+        let single = docforge::Document {
+            meta: doc.meta.clone(),
+            pages: vec![p],
+        };
         let original = docforge::emit::to_markdown(&single);
+        let page_pairs = by_page.get(page_key).map(Vec::as_slice).unwrap_or(&[]);
         let translated_page = docforge::emit::to_bilingual_markdown_with(
             &single,
-            translated,
+            page_pairs,
             docforge::emit::BiStrategy::TranslationOnly,
         );
         // 组内（原文页 ↔ 该页译文）空行分隔；组间（页 ↔ 页）用 --- 分隔
@@ -816,6 +847,7 @@ fn parse_document(
         docforge::backends::pdf::PdfOptions {
             mode: docforge::backends::pdf::OcrMode::Auto,
             engine: ocr,
+            ocr_batch: 4,
             ..Default::default()
         },
     );

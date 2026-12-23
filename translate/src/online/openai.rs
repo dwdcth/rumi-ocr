@@ -28,15 +28,15 @@ fn system_prompt_with_glossary(
     if !glossary.is_empty() {
         // 引擎链路里术语表是 (原文, 译文) 对（Engine 枚举不带自定义类型），
         // 这里回装成 Glossary 复用统一的 prompt_block 渲染
-        let g = crate::glossary::Glossary {
-            terms: glossary
+        let g = crate::glossary::Glossary::from_terms(
+            glossary
                 .iter()
                 .map(|(src, dst)| crate::glossary::GlossaryTerm {
                     src: src.clone(),
                     dst: dst.clone(),
                 })
                 .collect(),
-        };
+        );
         prompt.push_str(&g.prompt_block());
     }
     prompt

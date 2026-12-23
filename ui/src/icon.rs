@@ -129,11 +129,16 @@ pub fn app_icon_png(size: u32) -> Vec<u8> {
     png
 }
 
-/// 窗口图标位图：256px RGBA，交给 `cpui::Options::icon`
+/// 窗口图标位图：256px RGBA，交给 `cpui::Options::icon`（进程级缓存）。
 pub fn window_bitmap() -> cpui::Bitmap {
-    let img = app_icon_image(256);
-    let (w, h) = img.dimensions();
-    cpui::Bitmap::from_rgba(w, h, img.into_raw()).expect("窗口图标 Bitmap 构造失败")
+    static BITMAP: std::sync::OnceLock<cpui::Bitmap> = std::sync::OnceLock::new();
+    BITMAP
+        .get_or_init(|| {
+            let img = app_icon_image(256);
+            let (w, h) = img.dimensions();
+            cpui::Bitmap::from_rgba(w, h, img.into_raw()).expect("窗口图标 Bitmap 构造失败")
+        })
+        .clone()
 }
 
 /// 托盘图标位图：256px 等比缩到 64×64（HiDPI / Retina 清晰），交给 `cpui_desktop::Tray::new`

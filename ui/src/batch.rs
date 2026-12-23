@@ -104,31 +104,71 @@ fn process_one(path: &str, with_qr: bool) -> BatchFileOut {
     } else {
         vec![]
     };
+    let st = crate::settings::get();
     let opts = OcrOpts::from_settings();
     let mut pages = Vec::with_capacity(frames.len());
     let mut page_pngs = Vec::with_capacity(frames.len());
     let mut lines_full = Vec::with_capacity(frames.len());
-    for frame in &frames {
-        let raw = match recognize_raw(frame) {
-            Ok(r) => r,
-            Err(e) => return BatchFileOut::err(path.to_string(), e),
-        };
-        let (png, raw) = match export_page(frame, raw) {
-            Ok(v) => v,
-            Err(e) => return BatchFileOut::err(path.to_string(), e),
-        };
-        pages.push(to_ui_lines(raw.clone(), &opts));
-        lines_full.push(raw);
-        page_pngs.push(png);
+    if matches!(st.engine_choice(), rumi_core::settings::EngineChoice::Native)
+        && frames.len() > 1
+    {
+        for chunk in frames.chunks(4) {
+            let masked: Vec<Option<image::RgbaImage>> = chunk
+                .iter()
+                .map(|frame| {
+                    if st.ignore_regions.is_empty() {
+                        None
+                    } else {
+                        let mut m = frame.clone();
+                        let (w, h) = m.dimensions();
+                        rumi_core::pipeline::apply_ignore_regions_rgba(
+                            m.as_mut(),
+                            w,
+                            h,
+                            &st.ignore_regions,
+                        );
+                        Some(m)
+                    }
+                })
+                .collect();
+            let refs: Vec<&image::RgbaImage> = chunk
+                .iter()
+                .zip(&masked)
+                .map(|(orig, m)| m.as_ref().unwrap_or(orig))
+                .collect();
+            let batch_raw = match rumi_ocr::OcrEngine::global().recognize_many_refs(&refs) {
+                Ok(r) => r,
+                Err(e) => return BatchFileOut::err(path.to_string(), e.to_string()),
+            };
+            for (frame, raw) in chunk.iter().zip(batch_raw) {
+                let (png, raw) = match export_page(frame, raw) {
+                    Ok(v) => v,
+                    Err(e) => return BatchFileOut::err(path.to_string(), e),
+                };
+                pages.push(to_ui_lines(raw.clone(), &opts));
+                lines_full.push(raw);
+                page_pngs.push(png);
+            }
+        }
+    } else {
+        for frame in &frames {
+            let raw = match rumi_core::RumiBackend::global()
+                .recognize_raw_rgba_with_settings(frame, &st, Some(false), &[])
+                .map(|(lines, _)| lines)
+            {
+                Ok(r) => r,
+                Err(e) => return BatchFileOut::err(path.to_string(), e),
+            };
+            let (png, raw) = match export_page(frame, raw) {
+                Ok(v) => v,
+                Err(e) => return BatchFileOut::err(path.to_string(), e),
+            };
+            pages.push(to_ui_lines(raw.clone(), &opts));
+            lines_full.push(raw);
+            page_pngs.push(png);
+        }
     }
     BatchFileOut::ok(path.to_string(), pages, page_pngs, lines_full, qr)
-}
-
-fn recognize_raw(img: &image::RgbaImage) -> Result<Vec<OcrLine>, String> {
-    let st = crate::settings::get();
-    rumi_core::RumiBackend::global()
-        .recognize_raw_rgba_with_settings(img, &st, Some(false), &[])
-        .map(|(lines, _)| lines)
 }
 
 fn to_ui_lines(raw: Vec<OcrLine>, opts: &OcrOpts) -> Vec<UiLine> {
@@ -322,28 +362,22 @@ pub fn draw_batch_page(
 ) {
     let t = |k: &'static str| i18n::ts(lang, k);
 
-    // 1. 消费拖拽进窗口的文件/文件夹
+    // 1. 消费拖拽进窗口的文件/文件夹（目录递归扫描移至后台线程防阻塞 UI）
     let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
     if !dropped.is_empty() {
         let mut added = 0usize;
-        let mut truncated_any = false;
         for path in dropped {
             if path.is_dir() {
-                let (fs, truncated) = collect_files_recursive(&path);
-                truncated_any |= truncated;
-                added += fs.len();
-                state.files.extend(fs);
+                bus.spawn(move |bus| {
+                    let (files, truncated) = collect_files_recursive(&path);
+                    bus.send(AppMsg::BatchFolderCollected { files, truncated });
+                });
             } else if path.is_file() && is_supported_file(&path) {
                 state.files.push(path.display().to_string());
                 added += 1;
             }
         }
-        if truncated_any {
-            state.status = i18n::filln(
-                i18n::tt(i18n::k::BATCH_FOLDER_TRUNCATED),
-                &[&FOLDER_SCAN_CAP],
-            );
-        } else if added > 0 {
+        if added > 0 {
             state.status = i18n::tt(i18n::k::BATCH_STATUS_SELECTED).to_string();
         }
     }

@@ -70,6 +70,8 @@ pub enum PickerAction {
 #[derive(Default)]
 pub struct PickerState {
     pub frame: Option<Frame>,
+    pub frame_gen: u64,
+    pub scaled_cache: Option<(u64, u32, u32, Vec<u8>)>,
     pub drag_start: Option<(f32, f32)>,
     pub drag_cur: (f32, f32),
     pub canvas_rev: u64,
@@ -79,6 +81,8 @@ pub struct PickerState {
 impl PickerState {
     pub fn reset(&mut self, frame: Option<Frame>) {
         self.frame = frame;
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        self.scaled_cache = None;
         self.drag_start = None;
         self.drag_cur = (0.0, 0.0);
         self.last_img_rect = Rect::new(0.0, 0.0, 0.0, 0.0);
@@ -192,8 +196,8 @@ pub fn draw_picker_ui(ui: &mut Ui<'_>, state: &mut PickerState) -> PickerAction 
     }
 }
 
-/// 在 `App::paint` 中绘制冻结帧与实时拖选框。
-pub fn paint_picker(state: &PickerState, frame: &mut PaintFrame<'_>, rect: Rect) {
+/// 在 `App::paint` 中绘制冻结帧与实时拖选框（2× 目标尺寸缓存，拖选 4K 帧免逐帧重采样）。
+pub fn paint_picker(state: &mut PickerState, frame: &mut PaintFrame<'_>, rect: Rect) {
     frame.within(rect, |frame| {
         frame.rect(rect, Color::hex(0x0f1322));
         let Some(img) = &state.frame else {
@@ -203,7 +207,34 @@ pub fn paint_picker(state: &PickerState, frame: &mut PaintFrame<'_>, rect: Rect)
         if img_rect.w < 1.0 || img_rect.h < 1.0 {
             return;
         }
-        frame.pixels_scaled(img_rect, img.width, img.height, &img.rgba, img_rect);
+        let dst_w = (img_rect.w * 2.0).round().max(1.0) as u32;
+        let dst_h = (img_rect.h * 2.0).round().max(1.0) as u32;
+        if img.width > dst_w || img.height > dst_h {
+            let valid = state
+                .scaled_cache
+                .as_ref()
+                .is_some_and(|(g, cw, ch, _)| *g == state.frame_gen && *cw == dst_w && *ch == dst_h);
+            if !valid {
+                if let Some(view) =
+                    image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(img.width, img.height, &img.rgba)
+                {
+                    let resized = image::imageops::resize(
+                        &view,
+                        dst_w,
+                        dst_h,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    state.scaled_cache = Some((state.frame_gen, dst_w, dst_h, resized.into_raw()));
+                }
+            }
+            if let Some((_, cw, ch, buf)) = &state.scaled_cache {
+                frame.pixels_scaled(img_rect, *cw, *ch, buf, img_rect);
+            } else {
+                frame.pixels_scaled(img_rect, img.width, img.height, &img.rgba, img_rect);
+            }
+        } else {
+            frame.pixels_scaled(img_rect, img.width, img.height, &img.rgba, img_rect);
+        }
 
         if let Some(start) = state.drag_start {
             let sx = img_rect.x + start.0.min(state.drag_cur.0);

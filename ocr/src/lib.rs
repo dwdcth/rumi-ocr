@@ -17,7 +17,7 @@
 //! （PP-DocLayout-S 版面 + PP-OCRv6 文字 + PP-FormulaNet-S），公式区域
 //! 识别为 LaTeX 直接进 [`OcrLine::text`]；示例见 examples/formula.rs。
 
-use image::{DynamicImage, RgbImage, RgbaImage};
+use image::{RgbImage, RgbaImage};
 use oar_ocr::domain::structure::StructureResult;
 use oar_ocr::prelude::*;
 use oar_ocr::processors::BoundingBox;
@@ -140,12 +140,19 @@ impl OcrEngine {
     ///
     /// 阻塞（首次调用含引擎构建与模型下载）。
     pub fn recognize_many(&self, imgs: &[RgbaImage]) -> Result<Vec<Vec<OcrLine>>, OcrError> {
+        let refs: Vec<&RgbaImage> = imgs.iter().collect();
+        self.recognize_many_refs(&refs)
+    }
+
+    /// 引用切片版批量识别（避免调用方先克隆 `RgbaImage` 到 `Vec<RgbaImage>`）。
+    pub fn recognize_many_refs(&self, imgs: &[&RgbaImage]) -> Result<Vec<Vec<OcrLine>>, OcrError> {
         if imgs.is_empty() {
             return Ok(Vec::new());
         }
+        // 在获取引擎互斥锁之前完成 RGBA→RGB 转换，缩短持锁时间。
+        let rgb: Vec<RgbImage> = imgs.iter().map(|im| rgba_to_rgb(im)).collect();
         let guard = self.lock_engine()?;
         let engine = guard.as_ref().expect("lock_engine 保证已初始化");
-        let rgb: Vec<RgbImage> = imgs.iter().map(rgba_to_rgb).collect();
         let results = engine.predict(rgb)?;
         if results.len() != imgs.len() {
             return Err(OcrError::Oar(format!(
@@ -398,9 +405,15 @@ fn structure_lines(result: &StructureResult) -> Vec<OcrLine> {
     lines
 }
 
-/// RGBA 图像 → `RgbImage`（oar-ocr predict 的输入类型；alpha 直接丢弃，不预乘）。
+/// RGBA 图像 → `RgbImage`（零中间 RGBA 克隆，直接丢弃 alpha 通道）。
 fn rgba_to_rgb(img: &RgbaImage) -> RgbImage {
-    DynamicImage::ImageRgba8(img.clone()).into_rgb8()
+    let (w, h) = img.dimensions();
+    let src = img.as_raw();
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in src.chunks_exact(4) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    RgbImage::from_raw(w, h, rgb).expect("RGB buffer length matches dimensions")
 }
 
 /// oar `BoundingBox.points`（Vec<Point>）→ 固定四点框。
@@ -474,12 +487,33 @@ pub fn load_pdf_pages(path: &Path, first: u32, last: u32) -> Result<Vec<RgbaImag
     pdf_pages_via_hayro(path, PDF_DEFAULT_DPI, Some((first, last)))
 }
 
+/// 从内存 PDF 字节直接光栅化渲染全文档（免临时文件落盘往返）。
+pub fn load_pdf_bytes(bytes: Vec<u8>) -> Result<Vec<RgbaImage>, OcrError> {
+    load_pdf_bytes_dpi(bytes, PDF_DEFAULT_DPI)
+}
+
+/// [`load_pdf_bytes`] 的显式 DPI 版本。
+pub fn load_pdf_bytes_dpi(bytes: Vec<u8>, dpi: u32) -> Result<Vec<RgbaImage>, OcrError> {
+    pdf_bytes_via_hayro(bytes, "<memory>", dpi, None)
+}
+
 /// hayro 渲染闭区间页（1 起始）。`range = None` 渲染全文档。
 ///
 /// 白底合成（`bg_color = WHITE`）直接产出 RGBA8，单边像素设 16384 上界
 /// 防畸形大页 OOM（与 docforge 的 render_pages 同款防护）。
 fn pdf_pages_via_hayro(
     path: &Path,
+    dpi: u32,
+    range: Option<(u32, u32)>,
+) -> Result<Vec<RgbaImage>, OcrError> {
+    let bytes = std::fs::read(path)?;
+    let label = path.display().to_string();
+    pdf_bytes_via_hayro(bytes, &label, dpi, range)
+}
+
+fn pdf_bytes_via_hayro(
+    bytes: Vec<u8>,
+    label: &str,
     dpi: u32,
     range: Option<(u32, u32)>,
 ) -> Result<Vec<RgbaImage>, OcrError> {
@@ -490,9 +524,8 @@ fn pdf_pages_via_hayro(
 
     const MAX_RENDER_SIDE: f32 = 16384.0;
 
-    let bytes = std::fs::read(path)?;
     let pdf = Pdf::new(bytes)
-        .map_err(|e| OcrError::Pdf(format!("hayro 打开 PDF 失败（{}）：{e:?}", path.display())))?;
+        .map_err(|e| OcrError::Pdf(format!("hayro 打开 PDF 失败（{label}）：{e:?}")))?;
     let pages = pdf.pages();
     let (first, last) = match range {
         Some((f, l)) => (f, l),
@@ -532,7 +565,8 @@ fn pdf_pages_via_hayro(
         if w == 0 || h == 0 {
             return Err(OcrError::Pdf(format!("hayro 渲染第 {page_no} 页尺寸为空（{w}x{h}）")));
         }
-        let raw = pixmap.data_as_u8_slice().to_vec();
+        // 白底（opaque WHITE）合成后 alpha=255，AlphaPremultiplied 零拷贝直取缓冲。
+        let raw = pixmap.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied);
         let img = image::RgbaImage::from_raw(w, h, raw).ok_or_else(|| {
             OcrError::Pdf(format!("hayro 渲染第 {page_no} 页像素缓冲长度异常（{w}x{h}）"))
         })?;
@@ -547,7 +581,7 @@ fn pdf_pages_via_hayro(
 /// RGBA → luma 按 ITU-R BT.709 加权（image crate 行为，忽略 alpha），
 /// 透明底 QR 需宿主先合成白底。解码失败的 grid 忽略，返回空。
 pub fn scan_qr(img: &RgbaImage) -> Vec<String> {
-    let luma = DynamicImage::ImageRgba8(img.clone()).into_luma8();
+    let luma = image::imageops::colorops::grayscale(img);
     let mut prepared = rqrr::PreparedImage::prepare(luma);
     prepared
         .detect_grids()
@@ -653,6 +687,14 @@ mod tests {
         assert_eq!(rgb.get_pixel(0, 0).0, [255, 0, 0]);
         assert_eq!(rgb.get_pixel(1, 0).0, [0, 255, 0]);
         assert_eq!(rgb.get_pixel(0, 1).0, [0, 0, 255]);
+        assert_eq!(rgb.get_pixel(1, 1).0, [1, 2, 3]);
+    }
+
+    #[test]
+    fn scan_qr_decodes_generated_qr_without_rgba_clone() {
+        let png = qr::make_qr_png("rumi-perf-qr", 6).expect("生成 QR PNG 失败");
+        let img = load_frame_from_bytes(&png).expect("解码 QR PNG 失败");
+        assert_eq!(scan_qr(&img), vec!["rumi-perf-qr".to_string()]);
     }
 
     #[test]

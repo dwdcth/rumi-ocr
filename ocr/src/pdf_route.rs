@@ -87,6 +87,21 @@ impl DocforgeOcrEngine for RumiOcrAdapter {
             .map(|lines| lines.into_iter().map(to_recognized_line).collect())
             .map_err(|e| e.to_string())
     }
+
+    fn recognize_batch(
+        &self,
+        images: &[&image::RgbaImage],
+    ) -> Result<Vec<Vec<RecognizedLine>>, String> {
+        self.engine
+            .recognize_many_refs(images)
+            .map(|batch| {
+                batch
+                    .into_iter()
+                    .map(|lines| lines.into_iter().map(to_recognized_line).collect())
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// [`OcrLine`] → docforge [`RecognizedLine`] 字段映射（适配器单测的纯转换层）。
@@ -121,10 +136,8 @@ pub fn route_pdf(path: &Path, opts: &RouteOptions) -> Result<Vec<PdfPage>, OcrEr
             intra_page: false,
             on_progress: opts.on_progress.clone(),
             keep_raster_pages: false,
-            // 扫描页 OCR 攒批旋钮（docforge@35a1d99e）：4 = 连续扫描页按 4 页
-            // 一批喂引擎（接口层攒批，连续段截断如 7 页→4+3）。真批红利需
-            // 引擎覆写 recognize_batch——rumi 适配器当前逐图，此值先取攒批
-            // 上限，引擎侧批实现后无需再动配置。
+            // 扫描页 OCR 攒批旋钮：4 = 连续扫描页按 4 页一批喂给 recognize_batch
+            // （单次引擎锁 + oar-ocr 批量检测与跨页宽度分桶）。
             ocr_batch: 4,
         },
     );
@@ -140,17 +153,14 @@ pub fn route_pdf(path: &Path, opts: &RouteOptions) -> Result<Vec<PdfPage>, OcrEr
     }
 
     let mut out = Vec::with_capacity(doc.pages.len());
-    for page in &doc.pages {
-        let mut lines = Vec::new();
-        for b in &page.blocks {
+    for page in doc.pages {
+        let mut lines = Vec::with_capacity(page.blocks.len());
+        for b in page.blocks {
             // 空文本块跳过（等价旧 text_line_to_ocr 的空文本过滤）
             if b.content.trim().is_empty() {
                 continue;
             }
             let (score, r#box) = match b.source {
-                // OCR 行：score=confidence；quad 直通（旋转保真）；
-                // quad None（理论不发生，防御）退 bbox 左上原点四点；
-                // 两者皆缺给全零框（不产出比产出错框更稳）
                 BlockSource::Ocr => (
                     b.confidence.unwrap_or(0.0),
                     match (b.quad, b.bbox) {
@@ -159,10 +169,6 @@ pub fn route_pdf(path: &Path, opts: &RouteOptions) -> Result<Vec<PdfPage>, OcrEr
                         (None, None) => [[0.0; 2]; 4],
                     },
                 ),
-                // 文字层（Native 等来源 pdf 不产生，防御性同 TextLayer）：
-                // score=1.0（文字就在文件里，不存在"识别置信度"）；box 从
-                // bbox(pt, y 向上) 构造，顺序沿旧契约"左上→右上→右下→左下"
-                //（"上" = PDF y 更大侧）
                 _ => (
                     1.0,
                     match b.bbox {
@@ -172,7 +178,7 @@ pub fn route_pdf(path: &Path, opts: &RouteOptions) -> Result<Vec<PdfPage>, OcrEr
                 ),
             };
             lines.push(OcrLine {
-                text: b.content.clone(),
+                text: b.content,
                 score,
                 r#box,
             });

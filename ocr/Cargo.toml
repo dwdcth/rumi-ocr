@@ -30,11 +30,10 @@ regex = "1"
 # PNG 编码复用上面的 image。原为 dev-deps（测试 scan_qr），现转正
 qrcodegen = "1"
 # 文档解析（PDF 页级路由：文字层直提 vs 渲染+OCR，引擎注入式）。
-# 钉上游 v0.1.1 release tag（2026-11-22；上游已为 crates.io 收敛发布面但
-# 截至该 tag 仍未 publish，故继续走 git，tag 钉版取代跟 main 滚动——
-# 上线 crates.io 后改 version = "0.1.1" 一行即可）。pdf feature 自带
+# 钉性能优化后的上游 commit（b592057，较 v0.1.1 含 PDF hayro 上下文复用、零拷贝像素提取、
+# assemble_into 所有权直通、持久化缓冲复用及解析/回写热路径加速；上线 crates.io 后改 version 一行即可）。pdf feature 自带
 # pdf-inspector（传递依赖）与 image 0.25（与本 crate 同实例）。
-docforge = { git = "https://github.com/dwdcth/docforge", tag = "v0.1.1", default-features = false, features = ["pdf"] }
+docforge = { git = "https://github.com/dwdcth/docforge", rev = "b592057498330e7241379f9011a89f2c4e226f8d", default-features = false, features = ["pdf"] }
 # PDF 光栅化（load_pdf 全渲染路径）：纯 Rust 进程内渲染，与 docforge
 # pdf 路由同引擎同版本实例（0.9），零 pdftoppm/poppler 外部依赖。
 hayro = "0.9"

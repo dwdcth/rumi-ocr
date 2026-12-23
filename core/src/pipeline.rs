@@ -1,6 +1,5 @@
 //! pipeline —— 桌面端与服务端共用的图像处理、后处理、双层 PDF 与二维码管线。
 
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -154,18 +153,23 @@ pub fn apply_ignore_regions_rgba(rgba: &mut [u8], width: u32, height: u32, regio
         }
         for y in y0..y1 {
             let row = y as usize * stride;
-            for x in x0..x1 {
-                let i = row + x as usize * 4;
-                rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
-            }
+            rgba[row + x0 as usize * 4..row + x1 as usize * 4].fill(255);
         }
     }
 }
 
-/// RGBA 图像 → PNG 字节。
+/// RGBA 图像 → PNG 字节（Fast + Sub 兼顾编码速度与截图/扫描件体积）。
 pub fn frame_to_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ExtendedColorType, ImageEncoder};
     let mut png: Vec<u8> = Vec::new();
-    img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            ExtendedColorType::Rgba8,
+        )
         .map_err(|e| format!("PNG 编码: {e}"))?;
     Ok(png)
 }
@@ -188,8 +192,8 @@ pub fn is_pdf_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(b"%PDF-")
 }
 
-/// 成员行四点框的轴对齐并集。
-pub fn union_box(members: &[&OcrLine]) -> [[f32; 2]; 4] {
+/// 成员行四点框的轴对齐并集（迭代器版，避免每组分配 `Vec<&OcrLine>`）。
+fn union_box_iter<'a>(members: impl Iterator<Item = &'a OcrLine>) -> [[f32; 2]; 4] {
     let mut min = [f32::MAX; 2];
     let mut max = [f32::NEG_INFINITY; 2];
     for m in members {
@@ -211,6 +215,11 @@ pub fn union_box(members: &[&OcrLine]) -> [[f32; 2]; 4] {
     ]
 }
 
+/// 成员行四点框的轴对齐并集。
+pub fn union_box(members: &[&OcrLine]) -> [[f32; 2]; 4] {
+    union_box_iter(members.iter().copied())
+}
+
 /// 统一后处理：忽略规则过滤 → 排版解析（公式管线强制 `ByLine`）。
 /// 返回 `(输出行, 剔除行数, 编译失败正则)`。
 pub fn apply_postprocess(
@@ -229,15 +238,12 @@ pub fn apply_postprocess(
     let processed = postprocess::postprocess(lines, effective_layout, &rules);
     let out = processed
         .groups
-        .iter()
-        .zip(&processed.texts)
+        .into_iter()
+        .zip(processed.texts)
         .map(|(g, text)| {
-            let members: Vec<&OcrLine> = g.iter().map(|&i| &lines[i]).collect();
-            UmiLine {
-                text: text.clone(),
-                box_: union_box(&members),
-                score: members.iter().map(|l| l.score).fold(f32::INFINITY, f32::min),
-            }
+            let box_ = union_box_iter(g.iter().map(|&i| &lines[i]));
+            let score = g.iter().map(|&i| lines[i].score).fold(f32::INFINITY, f32::min);
+            UmiLine { text, box_, score }
         })
         .collect();
     (out, processed.ignored, processed.bad_regex)
@@ -268,21 +274,71 @@ pub fn export_dual_pdf_to_path(
     pages: &[(Vec<u8>, Vec<OcrLine>)],
     ignore_rules: &[String],
 ) -> Result<DualLayerStats, String> {
+    if ignore_rules.is_empty() {
+        return rumi_ocr::dual_pdf::export_dual_layer_pdf(out_path, pages)
+            .map_err(|e| e.to_string());
+    }
     let (pngs, line_pages): (Vec<Vec<u8>>, Vec<Vec<OcrLine>>) = pages.iter().cloned().unzip();
     let filtered = filter_ignored_lines(line_pages, ignore_rules);
     let pairs: Vec<(Vec<u8>, Vec<OcrLine>)> = pngs.into_iter().zip(filtered).collect();
     rumi_ocr::dual_pdf::export_dual_layer_pdf(out_path, &pairs).map_err(|e| e.to_string())
 }
 
-/// 导出双层可搜索 PDF 到内存字节（经 RAII 临时文件，离开作用域自动清理）。
+/// 导出双层可搜索 PDF 到内存字节（借用切片版，免 PNG 克隆与临时文件读写）。
+pub fn export_dual_pdf_bytes_refs(
+    pages: &[(&[u8], &[OcrLine])],
+    ignore_rules: &[String],
+) -> Result<(Vec<u8>, DualLayerStats), String> {
+    if ignore_rules.is_empty() {
+        return rumi_ocr::dual_pdf::export_dual_layer_pdf_bytes_refs(
+            pages,
+            rumi_ocr::dual_pdf::DEFAULT_DPI,
+        )
+        .map_err(|e| e.to_string());
+    }
+    let compiled: Vec<regex::Regex> = ignore_rules
+        .iter()
+        .filter_map(|r| regex::Regex::new(r.as_str()).ok())
+        .collect();
+    if compiled.is_empty() {
+        return rumi_ocr::dual_pdf::export_dual_layer_pdf_bytes_refs(
+            pages,
+            rumi_ocr::dual_pdf::DEFAULT_DPI,
+        )
+        .map_err(|e| e.to_string());
+    }
+    let filtered: Vec<Vec<OcrLine>> = pages
+        .iter()
+        .map(|(_, lines)| {
+            lines
+                .iter()
+                .filter(|l| !compiled.iter().any(|re| re.is_match(&l.text)))
+                .cloned()
+                .collect()
+        })
+        .collect();
+    let refs: Vec<(&[u8], &[OcrLine])> = pages
+        .iter()
+        .zip(&filtered)
+        .map(|((png, _), lines)| (*png, lines.as_slice()))
+        .collect();
+    rumi_ocr::dual_pdf::export_dual_layer_pdf_bytes_refs(
+        &refs,
+        rumi_ocr::dual_pdf::DEFAULT_DPI,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// 导出双层可搜索 PDF 到内存字节（直接内存序列化，免临时文件读写）。
 pub fn export_dual_pdf_bytes(
     pages: &[(Vec<u8>, Vec<OcrLine>)],
     ignore_rules: &[String],
 ) -> Result<(Vec<u8>, DualLayerStats), String> {
-    let tmp = TempFileGuard::new("rumi-dual", "pdf");
-    let stats = export_dual_pdf_to_path(tmp.path(), pages, ignore_rules)?;
-    let bytes = std::fs::read(tmp.path()).map_err(|e| format!("读取双层 PDF 失败：{e}"))?;
-    Ok((bytes, stats))
+    let refs: Vec<(&[u8], &[OcrLine])> = pages
+        .iter()
+        .map(|(png, lines)| (png.as_slice(), lines.as_slice()))
+        .collect();
+    export_dual_pdf_bytes_refs(&refs, ignore_rules)
 }
 
 pub fn scan_qr_image(img: &RgbaImage) -> Vec<String> {

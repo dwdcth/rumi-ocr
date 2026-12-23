@@ -100,12 +100,17 @@ pub(crate) fn agent() -> ureq::Agent {
         .build()
 }
 
-/// 薄发送层：执行 RequestSpec，返回 2xx 响应体文本。
+pub(crate) fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(agent)
+}
+
+/// 薄发送层：执行 RequestSpec，返回 2xx 响应体文本（复用全局 Agent 连接池与 TLS 配置）。
 ///
 /// 错误不带 provider 前缀（由各 provider 的 translate() 包一层 `"<provider>: "`）；
 /// ureq 2.x 对非 2xx 状态返回 `Err(Error::Status(code, resp))`，响应体可从错误里取出。
 pub(crate) fn send(spec: &RequestSpec) -> Result<String, String> {
-    let agent = agent();
+    let agent = shared_agent();
     let mut req = match spec.method {
         "GET" => agent.get(&spec.url),
         "POST" => agent.post(&spec.url),

@@ -114,9 +114,14 @@ impl DocCache {
                 return;
             }
         }
-        let file = CacheFile {
+        #[derive(serde::Serialize)]
+        struct CacheFileRef<'a> {
+            version: u32,
+            entries: &'a HashMap<String, String>,
+        }
+        let file = CacheFileRef {
             version: CACHE_VERSION,
-            entries: self.entries.clone(),
+            entries: &self.entries,
         };
         let Ok(json) = serde_json::to_string(&file) else {
             return;

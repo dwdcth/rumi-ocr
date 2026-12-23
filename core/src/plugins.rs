@@ -182,6 +182,7 @@ pub struct PluginRuntime {
     plugins_dir: PathBuf,
     python: PathBuf,
     worker: Mutex<Option<WorkerBox>>,
+    worker_pid: std::sync::atomic::AtomicU32,
     schema_cache: Mutex<Option<PluginInfoView>>,
 }
 
@@ -191,6 +192,7 @@ impl PluginRuntime {
             plugins_dir,
             python,
             worker: Mutex::new(None),
+            worker_pid: std::sync::atomic::AtomicU32::new(0),
             schema_cache: Mutex::new(None),
         }
     }
@@ -233,11 +235,15 @@ impl PluginRuntime {
     }
 
     pub fn active_worker_pid(&self) -> Option<u32> {
-        self.worker_lock().as_ref().and_then(|w| w.proc.id())
+        let pid = self.worker_pid.load(std::sync::atomic::Ordering::Relaxed);
+        (pid != 0).then_some(pid)
     }
 
     pub fn drop_worker(&self) {
-        *self.worker_lock() = None;
+        let mut guard = self.worker_lock();
+        *guard = None;
+        self.worker_pid
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn cache_schema(&self, info: PluginInfoView) {
@@ -274,10 +280,13 @@ impl PluginRuntime {
         }
         let proc = BlockingPluginProcess::spawn(&self.python, dir, lang)
             .map_err(|e| format!("启动 worker：{e}"))?;
+        let pid = proc.id().unwrap_or(0);
         *guard = Some(WorkerBox {
             name: name.to_string(),
             proc,
         });
+        self.worker_pid
+            .store(pid, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -438,10 +447,13 @@ impl PluginRuntime {
             }
             let proc = BlockingPluginProcess::spawn(&self.python, &dir, new_lang)
                 .map_err(|e| format!("按新语言重启 worker：{e}"))?;
+            let pid = proc.id().unwrap_or(0);
             *guard = Some(WorkerBox {
                 name: name.clone(),
                 proc,
             });
+            self.worker_pid
+                .store(pid, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(c) = cached
             && c.name == name
@@ -488,5 +500,13 @@ mod tests {
         assert_eq!(coerced["threshold"], json!(0.8));
         assert_eq!(coerced["language"], json!("zh_CN"));
         assert_eq!(coerced["api_key"], json!(""));
+    }
+
+    #[test]
+    fn active_worker_pid_starts_none_without_locking_worker_mutex() {
+        let rt = PluginRuntime::new(PathBuf::from("/tmp"), PathBuf::from("python3"));
+        let _guard = rt.worker_lock();
+        // worker Mutex 被占用期间，active_worker_pid 仍应无阻塞返回 None。
+        assert_eq!(rt.active_worker_pid(), None);
     }
 }

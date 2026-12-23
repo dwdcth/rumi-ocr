@@ -89,18 +89,36 @@ pub fn translate(
     let mut out = match engine {
         Engine::Offline => {
             let eng = engine::shared();
-            let mut res = Vec::with_capacity(texts.len());
-            for t in texts {
-                if t.trim().is_empty() {
-                    res.push(String::new());
-                    continue;
+            if texts.len() <= 1 {
+                let mut res = Vec::with_capacity(texts.len());
+                for t in texts {
+                    if t.trim().is_empty() {
+                        res.push(String::new());
+                    } else {
+                        res.push(eng.translate(t, &from, &to).map_err(|e| e.to_string())?);
+                    }
                 }
-                res.push(
-                    eng.translate(t, &from, &to)
-                        .map_err(|e| e.to_string())?,
-                );
+                res
+            } else {
+                let mut idxs = Vec::with_capacity(texts.len());
+                let mut non_empty = Vec::with_capacity(texts.len());
+                for (i, t) in texts.iter().enumerate() {
+                    if !t.trim().is_empty() {
+                        idxs.push(i);
+                        non_empty.push(t.clone());
+                    }
+                }
+                let mut res = vec![String::new(); texts.len()];
+                if !non_empty.is_empty() {
+                    let translated = eng
+                        .translate_texts(&non_empty, &from, &to)
+                        .map_err(|e| e.to_string())?;
+                    for (i, tr) in idxs.into_iter().zip(translated) {
+                        res[i] = tr;
+                    }
+                }
+                res
             }
-            res
         }
         online_engine => {
             let oe = match online_engine {

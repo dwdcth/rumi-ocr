@@ -356,22 +356,26 @@ impl WidthGuess for char {
     }
 }
 
-/// 从 TTC 集合中取出一个可用 face 的独立字节：优先名字含 "SC" 的面，否则 index 0。
-/// 表数据在原 TTC 中原位不动，仅重写头部为该 face 自己的表目录。
+/// 从 TTC 集合中取出一个可用 face 的独立字节（进程级缓存，且仅原地探测 name 表挑选 SC 面）。
 fn load_embeddable_font() -> Option<Vec<u8>> {
-    for path in CJK_FONT_CANDIDATES {
-        let Ok(bytes) = std::fs::read(path) else { continue };
-        let face = if bytes.starts_with(b"ttcf") {
-            extract_ttc_face(&bytes)
-        } else {
-            Some(bytes)
-        };
-        if face.is_some() {
-            return face;
-        }
-        eprintln!("bilingual_pdf：字体 {path} 无法使用，尝试下一候选");
-    }
-    None
+    static CACHE: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            for path in CJK_FONT_CANDIDATES {
+                let Ok(bytes) = std::fs::read(path) else { continue };
+                let face = if bytes.starts_with(b"ttcf") {
+                    extract_ttc_face(&bytes)
+                } else {
+                    Some(bytes)
+                };
+                if face.is_some() {
+                    return face;
+                }
+                eprintln!("bilingual_pdf：字体 {path} 无法使用，尝试下一候选");
+            }
+            None
+        })
+        .clone()
 }
 
 fn extract_ttc_face(ttc: &[u8]) -> Option<Vec<u8>> {
@@ -379,18 +383,50 @@ fn extract_ttc_face(ttc: &[u8]) -> Option<Vec<u8>> {
     if count == 0 {
         return None;
     }
-    // 先找 SC（简体中文）面；找不到退回第 0 面（Noto CJK 各面覆盖一致，仅字形 regional 变体不同）
-    let mut fallback = None;
+    let mut chosen = 0usize;
     for i in 0..count {
-        let face = ttc_face_bytes(ttc, i)?;
-        if i == 0 {
-            fallback = Some(face.clone());
-        }
-        if face_family_contains(&face, "SC") {
-            return Some(face);
+        if ttc_face_family_contains(ttc, i, "SC") {
+            chosen = i;
+            break;
         }
     }
-    fallback
+    ttc_face_bytes(ttc, chosen)
+}
+
+fn ttc_face_family_contains(ttc: &[u8], index: usize, needle: &str) -> bool {
+    let Some(off) = be_u32(ttc, 12 + 4 * index).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(nt_off) = off.checked_add(4) else {
+        return false;
+    };
+    let Some(num_tables) = be_u16(ttc, nt_off).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(dir_start) = off.checked_add(12) else {
+        return false;
+    };
+    for i in 0..num_tables {
+        let Some(rec) = i.checked_mul(16).and_then(|d| dir_start.checked_add(d)) else {
+            return false;
+        };
+        if rec.checked_add(16).is_none_or(|end| end > ttc.len()) {
+            return false;
+        }
+        if &ttc[rec..rec + 4] == b"name" {
+            let (Some(tbl_off), Some(tbl_len)) = (
+                be_u32(ttc, rec + 8).map(|v| v as usize),
+                be_u32(ttc, rec + 12).map(|v| v as usize),
+            ) else {
+                return false;
+            };
+            if tbl_off.checked_add(tbl_len).is_none_or(|end| end > ttc.len()) {
+                return false;
+            }
+            return name_table_contains(&ttc[tbl_off..tbl_off + tbl_len], needle);
+        }
+    }
+    false
 }
 
 /// 按 face 索引切出独立 sfnt 字节。
@@ -440,36 +476,6 @@ fn ttc_face_bytes(ttc: &[u8], index: usize) -> Option<Vec<u8>> {
         out.extend_from_slice(&ttc[*tbl_off..tbl_off + tbl_len]);
     }
     Some(out)
-}
-
-/// face 字节（独立 sfnt：4 字节签名 + 表目录）的 name 表族名/全名是否包含 `needle`。
-fn face_family_contains(face: &[u8], needle: &str) -> bool {
-    // 签名占 4 字节，numTables 在 +4，表记录从 +12 开始
-    let num_tables = match be_u16(face, 4) {
-        Some(n) => n as usize,
-        None => return false,
-    };
-    for i in 0..num_tables {
-        let rec = 12 + i * 16;
-        if rec + 16 > face.len() {
-            return false;
-        }
-        if &face[rec..rec + 4] == b"name" {
-            let off = match be_u32(face, rec + 8) {
-                Some(o) => o as usize,
-                None => return false,
-            };
-            let len = match be_u32(face, rec + 12) {
-                Some(l) => l as usize,
-                None => return false,
-            };
-            if off + len > face.len() {
-                return false;
-            }
-            return name_table_contains(&face[off..off + len], needle);
-        }
-    }
-    false
 }
 
 /// name 表（format 0）的 nameID 1/4 记录（解码 UTF-16BE 或 Latin-1）是否包含 `needle`。

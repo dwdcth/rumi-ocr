@@ -204,7 +204,12 @@ fn next_hist_seq() -> u64 {
 pub fn save_history_png(dir: &Path, at: u64, seq: u64, png: &[u8]) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let path = dir.join(format!("{at}_{seq}.png"));
-    std::fs::write(&path, png)?;
+    let tmp = dir.join(format!(".{at}_{seq}.png.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, png)?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(path)
 }
 
@@ -269,7 +274,29 @@ pub fn thumb_png_of(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((out, w, h))
 }
 
+/// 内存 RGBA 帧直出缩略图 `cpui::Bitmap`（免 PNG 编解码往返）。
+pub fn thumb_bitmap_from_frame(frame: &Frame) -> Option<cpui::Bitmap> {
+    let view = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+        frame.width,
+        frame.height,
+        &frame.rgba,
+    )?;
+    let (w, h) = (frame.width, frame.height);
+    let long_edge = w.max(h);
+    if long_edge <= THUMB_MAX_EDGE {
+        cpui::Bitmap::from_rgba(w, h, frame.rgba.clone())
+    } else {
+        let scale = THUMB_MAX_EDGE as f64 / long_edge as f64;
+        let tw = (w as f64 * scale).round().max(1.0) as u32;
+        let th = (h as f64 * scale).round().max(1.0) as u32;
+        let small = image::imageops::thumbnail(&view, tw, th);
+        let (sw, sh) = small.dimensions();
+        cpui::Bitmap::from_rgba(sw, sh, small.into_raw())
+    }
+}
+
 /// PNG 字节 → 缩略图 `cpui::Bitmap`（免 base64 编码）。
+#[allow(dead_code)]
 pub fn thumb_bitmap_of(png: &[u8]) -> Option<cpui::Bitmap> {
     let img = image::load_from_memory(png).ok()?;
     let thumb = if img.width().max(img.height()) <= THUMB_MAX_EDGE {
@@ -277,7 +304,7 @@ pub fn thumb_bitmap_of(png: &[u8]) -> Option<cpui::Bitmap> {
     } else {
         img.thumbnail(THUMB_MAX_EDGE, THUMB_MAX_EDGE)
     };
-    let rgba = thumb.to_rgba8();
+    let rgba = thumb.into_rgba8();
     let (w, h) = rgba.dimensions();
     cpui::Bitmap::from_rgba(w, h, rgba.into_raw())
 }
@@ -328,10 +355,21 @@ pub fn crop_frame_region(
     if ix1.saturating_sub(ix0) < 4 || iy1.saturating_sub(iy0) < 4 {
         return None;
     }
-    let img = image::RgbaImage::from_raw(nat_w, nat_h, frame.rgba.clone()).map(|full| {
-        image::imageops::crop_imm(&full, ix0, iy0, ix1 - ix0, iy1 - iy0).to_image()
-    })?;
-    Some(Frame::from_rgba_image(img))
+    let cw = ix1 - ix0;
+    let ch = iy1 - iy0;
+    let src_stride = nat_w as usize * 4;
+    let dst_stride = cw as usize * 4;
+    let mut out = vec![0u8; dst_stride * ch as usize];
+    for row in 0..ch as usize {
+        let sy = (iy0 as usize + row) * src_stride + ix0 as usize * 4;
+        let dy = row * dst_stride;
+        out[dy..dy + dst_stride].copy_from_slice(&frame.rgba[sy..sy + dst_stride]);
+    }
+    Some(Frame {
+        rgba: out,
+        width: cw,
+        height: ch,
+    })
 }
 
 /// 选区方式决策：`Kind::Region` 是否应改走内置冻结帧选择器。
@@ -562,25 +600,20 @@ pub fn spawn_recognize(bus: UiBus, frame: Frame, label: String, opts: OcrOpts) {
 
                 crate::logger::info("ocr", format!("[ocr] 完成 lines={count}"));
 
-                let png = frame_to_png(&frame.to_rgba_image()).unwrap_or_default();
                 let at = now_secs();
-                let png_path = if png.is_empty() {
-                    None
-                } else {
-                    save_history_png(&history_dir(), at, next_hist_seq(), &png).ok()
-                };
-                let thumb = if png.is_empty() {
-                    None
-                } else {
-                    thumb_bitmap_of(&png)
-                };
-                let _ = prune_history_dir(&history_dir(), HISTORY_CAP);
+                let seq = next_hist_seq();
+                let dir = history_dir();
+                let png_path = dir.join(format!("{at}_{seq}.png"));
+                let thumb = thumb_bitmap_from_frame(&frame);
+                let persist_w = frame.width;
+                let persist_h = frame.height;
+                let persist_rgba = frame.rgba.clone();
 
                 let history = HistoryItem {
                     at,
                     summary,
                     count,
-                    png_path,
+                    png_path: Some(png_path),
                     thumb,
                     w: frame.width,
                     h: frame.height,
@@ -592,6 +625,7 @@ pub fn spawn_recognize(bus: UiBus, frame: Frame, label: String, opts: OcrOpts) {
                     sound::play_done_chime();
                 }
 
+                // 先回传识别结果解除 UI 等待，PNG 编码与原子落盘移至关键路径之后执行。
                 bus.send(AppMsg::RecognizeDone {
                     frame,
                     label,
@@ -601,6 +635,13 @@ pub fn spawn_recognize(bus: UiBus, frame: Frame, label: String, opts: OcrOpts) {
                     elapsed,
                     history,
                 });
+
+                if let Some(img) = image::RgbaImage::from_raw(persist_w, persist_h, persist_rgba)
+                    && let Ok(png) = frame_to_png(&img)
+                {
+                    let _ = save_history_png(&dir, at, seq, &png);
+                    let _ = prune_history_dir(&dir, HISTORY_CAP);
+                }
             }
             Err(e) => {
                 let msg = i18n::fill(i18n::tt(i18n::k::STA_RECOGNIZE_FAIL), &e);
@@ -613,10 +654,17 @@ pub fn spawn_recognize(bus: UiBus, frame: Frame, label: String, opts: OcrOpts) {
 
 pub fn spawn_load_history_full(bus: UiBus, at: u64, path: PathBuf) {
     bus.spawn(move |bus| {
+        // 若用户立刻点击刚完成识别的历史条目，等待异步原子写入就绪（最多 ~1.5s）。
+        for _ in 0..30 {
+            if path.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let frame = std::fs::read(&path)
             .ok()
             .and_then(|bytes| image::load_from_memory(&bytes).ok())
-            .map(|img| Frame::from_rgba_image(img.to_rgba8()));
+            .map(|img| Frame::from_rgba_image(img.into_rgba8()));
         bus.send(AppMsg::HistoryFullLoaded { at, frame });
     });
 }

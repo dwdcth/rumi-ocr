@@ -291,6 +291,7 @@ struct RumiApp {
     theme: String,
     lang: String,
     frameless: bool,
+    close_to_tray: bool,
     session: String,
 
     // ── 后端 / 引擎 / 热键状态 ──
@@ -306,7 +307,9 @@ struct RumiApp {
     // ── 识别页状态 ──
     status: String,
     shot_frame: Option<Frame>,
-    shot_bitmap: Option<cpui::Bitmap>,
+    shot_frame_gen: u64,
+    preview_scaled: Option<(u64, u32, u32, Vec<u8>)>,
+    preview_fallback: Option<cpui::Bitmap>,
     preview_rev: u64,
     last_img_rect: Rect,
     drag_start: Option<(f32, f32)>,
@@ -375,6 +378,7 @@ impl RumiApp {
             theme: s.theme.clone(),
             lang: s.lang.clone(),
             frameless: s.frameless,
+            close_to_tray: s.close_to_tray,
             session: std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
 
             backend: i18n::tt(i18n::k::STA_PROBING).to_string(),
@@ -388,7 +392,9 @@ impl RumiApp {
 
             status: i18n::tt(i18n::k::STATUS_READY).to_string(),
             shot_frame: None,
-            shot_bitmap: None,
+            shot_frame_gen: 0,
+            preview_scaled: None,
+            preview_fallback: None,
             preview_rev: 1,
             last_img_rect: Rect::new(0.0, 0.0, 0.0, 0.0),
             drag_start: None,
@@ -516,10 +522,10 @@ impl RumiApp {
     }
 
     fn set_preview_frame(&mut self, frame: Option<Frame>) {
-        self.shot_bitmap = frame
-            .as_ref()
-            .and_then(|f| cpui::Bitmap::from_rgba(f.width, f.height, f.rgba.clone()));
         self.shot_frame = frame;
+        self.shot_frame_gen = self.shot_frame_gen.wrapping_add(1);
+        self.preview_scaled = None;
+        self.preview_fallback = None;
         self.bump_preview();
     }
 
@@ -626,7 +632,6 @@ impl RumiApp {
             }
             AppMsg::FrameCaptured { frame, label } => {
                 self.tab = TAB_MAIN;
-                self.set_preview_frame(Some(frame.clone()));
                 self.status = i18n::filln(
                     i18n::tt(i18n::k::STA_CAP_OK),
                     &[&label, &frame.width, &frame.height],
@@ -816,7 +821,7 @@ impl RumiApp {
                 self.translate.on_doc_done(outcome);
             }
             AppMsg::TranslateModelsRefreshed(list) => {
-                self.translate.installed = list;
+                self.translate.set_installed(list);
             }
             AppMsg::TranslateDownloadProgress {
                 key,
@@ -847,7 +852,7 @@ impl RumiApp {
     }
 
     fn draw_titlebar(&mut self, ui: &mut Ui<'_>) {
-        let close_tip = if settings::get().close_to_tray {
+        let close_tip = if self.close_to_tray {
             i18n::tt(i18n::k::TB_HIDE)
         } else {
             i18n::tt(i18n::k::TB_CLOSE)
@@ -1375,11 +1380,12 @@ impl RumiApp {
     }
 
     fn handle_preview_pointer(&mut self, ui: &Ui<'_>, resp: &cpui::Response) {
-        let Some(frame) = self.shot_frame.clone() else {
-            return;
+        let (fw, fh) = match self.shot_frame.as_ref() {
+            Some(f) => (f.width, f.height),
+            None => return,
         };
         let area_rect = resp.rect();
-        let img_rect = picker::fit_rect(area_rect, frame.width, frame.height);
+        let img_rect = picker::fit_rect(area_rect, fw, fh);
         if img_rect.w < 1.0 || img_rect.h < 1.0 {
             return;
         }
@@ -1456,16 +1462,16 @@ impl RumiApp {
                         }
                     }
                 } else {
-                    let sx = frame.width as f64 / dw;
-                    let sy = frame.height as f64 / dh;
-                    let ix0 = ((x0.min(x1) * sx).floor() as i64).clamp(0, frame.width as i64) as u32;
-                    let iy0 =
-                        ((y0.min(y1) * sy).floor() as i64).clamp(0, frame.height as i64) as u32;
-                    let ix1 = ((x1.max(x0) * sx).ceil() as i64).clamp(0, frame.width as i64) as u32;
-                    let iy1 =
-                        ((y1.max(y0) * sy).ceil() as i64).clamp(0, frame.height as i64) as u32;
+                    let sx = fw as f64 / dw;
+                    let sy = fh as f64 / dh;
+                    let ix0 = ((x0.min(x1) * sx).floor() as i64).clamp(0, fw as i64) as u32;
+                    let iy0 = ((y0.min(y1) * sy).floor() as i64).clamp(0, fh as i64) as u32;
+                    let ix1 = ((x1.max(x0) * sx).ceil() as i64).clamp(0, fw as i64) as u32;
+                    let iy1 = ((y1.max(y0) * sy).ceil() as i64).clamp(0, fh as i64) as u32;
                     if ix1.saturating_sub(ix0) >= 4 && iy1.saturating_sub(iy0) >= 4 {
-                        if let Some(bus) = self.bus.clone() {
+                        if let (Some(bus), Some(frame)) =
+                            (self.bus.clone(), self.shot_frame.clone())
+                        {
                             ocr_flow::spawn_crop_to_clipboard(bus, frame, ix0, iy0, ix1, iy1);
                         }
                     }
@@ -1583,7 +1589,10 @@ impl RumiApp {
                 self.lines = restored;
                 self.texts = it.texts;
                 self.locate = None;
-                self.shot_bitmap = it.thumb;
+                self.shot_frame = None;
+                self.preview_scaled = None;
+                self.preview_fallback = it.thumb;
+                self.bump_preview();
                 self.status = i18n::tt(i18n::k::HIST_RESTORED).to_string();
                 match it.png_path {
                     Some(path) => {
@@ -1845,6 +1854,7 @@ impl RumiApp {
                         .changed()
                     {
                         let to_tray = self.form.close_action == "tray";
+                        self.close_to_tray = to_tray;
                         let _ = settings::update(|s| {
                             s.close_to_tray = to_tray;
                             Ok(())
@@ -2024,8 +2034,7 @@ impl RumiApp {
         });
 
         if res.is_ok() {
-            self.translate.engine_sel = self.form.tr_engine.clone();
-            self.translate.doc_layout = self.form.tr_doc_layout.clone();
+            self.translate.sync_from_settings(&settings::get().translate);
         }
 
         match res {
@@ -2186,7 +2195,7 @@ impl App for RumiApp {
 
     fn paint(&mut self, tag: u32, frame: &mut PaintFrame<'_>, rect: Rect) {
         if tag == picker::TAG_PICKER {
-            picker::paint_picker(&self.picker_state, frame, rect);
+            picker::paint_picker(&mut self.picker_state, frame, rect);
             return;
         }
         if tag != TAG_PREVIEW {
@@ -2194,6 +2203,14 @@ impl App for RumiApp {
         }
         frame.within(rect, |frame| {
             let Some(img) = &self.shot_frame else {
+                if let Some(fb) = &self.preview_fallback {
+                    let (fw, fh) = fb.size();
+                    let img_rect = picker::fit_rect(rect, fw, fh);
+                    if img_rect.w >= 1.0 && img_rect.h >= 1.0 {
+                        frame.rect(img_rect, Color::hex(0xffffff));
+                        frame.pixels_scaled(img_rect, fw, fh, fb.rgba(), img_rect);
+                    }
+                }
                 return;
             };
             let img_rect = picker::fit_rect(rect, img.width, img.height);
@@ -2202,7 +2219,39 @@ impl App for RumiApp {
             }
             // 白色衬底（保证透明 PNG 与二维码可读可扫）
             frame.rect(img_rect, Color::hex(0xffffff));
-            frame.pixels_scaled(img_rect, img.width, img.height, &img.rgba, img_rect);
+            let dst_w = (img_rect.w * 2.0).round().max(1.0) as u32;
+            let dst_h = (img_rect.h * 2.0).round().max(1.0) as u32;
+            if img.width > dst_w || img.height > dst_h {
+                let valid = self
+                    .preview_scaled
+                    .as_ref()
+                    .is_some_and(|(g, cw, ch, _)| {
+                        *g == self.shot_frame_gen && *cw == dst_w && *ch == dst_h
+                    });
+                if !valid {
+                    if let Some(view) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+                        img.width,
+                        img.height,
+                        &img.rgba,
+                    ) {
+                        let resized = image::imageops::resize(
+                            &view,
+                            dst_w,
+                            dst_h,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        self.preview_scaled =
+                            Some((self.shot_frame_gen, dst_w, dst_h, resized.into_raw()));
+                    }
+                }
+                if let Some((_, cw, ch, buf)) = &self.preview_scaled {
+                    frame.pixels_scaled(img_rect, *cw, *ch, buf, img_rect);
+                } else {
+                    frame.pixels_scaled(img_rect, img.width, img.height, &img.rgba, img_rect);
+                }
+            } else {
+                frame.pixels_scaled(img_rect, img.width, img.height, &img.rgba, img_rect);
+            }
 
             // 忽略区域覆盖层
             for r in &self.ignore_regions {

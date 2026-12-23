@@ -18,16 +18,26 @@ pub struct GlossaryTerm {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Glossary {
     pub terms: Vec<GlossaryTerm>,
+    index: std::collections::HashMap<String, usize>,
 }
 
 impl Glossary {
+    /// 从条目列表构建（同时建好精确匹配索引；同键取首现）。
+    pub fn from_terms(terms: Vec<GlossaryTerm>) -> Self {
+        let mut index = std::collections::HashMap::with_capacity(terms.len());
+        for (i, t) in terms.iter().enumerate() {
+            index.entry(t.src.trim().to_string()).or_insert(i);
+        }
+        Self { terms, index }
+    }
+
     /// 解析设置文本域（"原文 = 译文" 行式；# 注释/空行/无 = 的行跳过）。
     ///
     /// 行规则（规格 §1 写死）：`=` 两侧空格容忍；`#` 开头行（trim 后）=
     /// 注释；空行忽略；`=` 取**第一个**（译文里再出现 `=` 属译文内容）；
     /// 无 `=` 或任一侧 trim 后为空的行视为解析失败，静默跳过。
     pub fn parse(text: &str) -> Self {
-        let terms = text
+        let terms: Vec<GlossaryTerm> = text
             .lines()
             .map(str::trim)
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -38,7 +48,7 @@ impl Glossary {
             })
             .filter(|t| !t.src.is_empty() && !t.dst.is_empty())
             .collect();
-        Self { terms }
+        Self::from_terms(terms)
     }
 
     /// 单元文本精确匹配某术语（trim 相等）→ 直接用术语译文（跳过引擎）。
@@ -48,10 +58,8 @@ impl Glossary {
     /// （find 语义，与文本域从上到下的直觉一致）。
     pub fn exact_match(&self, unit_text: &str) -> Option<&str> {
         let key = unit_text.trim();
-        self.terms
-            .iter()
-            .find(|t| t.src.trim() == key)
-            .map(|t| t.dst.as_str())
+        let &idx = self.index.get(key)?;
+        self.terms.get(idx).map(|t| t.dst.as_str())
     }
 
     /// 非空且有条目。
@@ -81,8 +89,8 @@ mod tests {
     /// parse 基本形态（规格 §6 的冒烟锚，详测在 tests/glossary_tests.rs）。
     #[test]
     fn parse_and_match_smoke() {
-        let g = Glossary::parse("thread pool = 线程池\n# 注释\n\nbad line");
-        assert_eq!(g.terms.len(), 1);
+        let g = Glossary::parse("thread pool = 线程池\n# 注释\n\nbad line\nthread pool = 重复忽略");
+        assert_eq!(g.terms.len(), 2);
         assert_eq!(g.exact_match("thread pool"), Some("线程池"));
         assert!(g.exact_match("执行绪").is_none());
     }

@@ -330,6 +330,10 @@ pub struct TranslateState {
 
     catalog_open: bool,
     catalog: CatalogState,
+    catalog_rev: u64,
+    installed_rev: u64,
+    catalog_cache: Option<(u64, u64, Vec<CatalogRowView>)>,
+    tr_settings: TranslateSettings,
 }
 
 impl TranslateState {
@@ -366,7 +370,23 @@ impl TranslateState {
             deleting: None,
             catalog_open: false,
             catalog: CatalogState::NotFetched,
+            catalog_rev: 0,
+            installed_rev: 0,
+            catalog_cache: None,
+            tr_settings: st.clone(),
         }
+    }
+
+    pub fn sync_from_settings(&mut self, st: &TranslateSettings) {
+        self.engine_sel = st.engine.clone();
+        self.doc_layout = st.doc_layout.clone();
+        self.tr_settings = st.clone();
+    }
+
+    pub fn set_installed(&mut self, list: Vec<InstalledInfo>) {
+        self.installed = list;
+        self.installed_rev = self.installed_rev.wrapping_add(1);
+        self.catalog_cache = None;
     }
 
     pub fn request_refresh_if_needed(&mut self, bus: &UiBus) {
@@ -708,6 +728,8 @@ impl TranslateState {
             Ok(list) => CatalogState::Loaded(list),
             Err(e) => CatalogState::Failed(e),
         };
+        self.catalog_rev = self.catalog_rev.wrapping_add(1);
+        self.catalog_cache = None;
     }
 }
 
@@ -764,8 +786,7 @@ pub fn draw_translate_page(
         st.start_import_path(pkg.clone(), bus);
     }
 
-    let tr_now = settings::get().translate;
-    let need_cfg = !engine_enabled(&tr_now, &st.engine_sel);
+    let need_cfg = !engine_enabled(&st.tr_settings, &st.engine_sel);
 
     let mut from_opts: Vec<(String, String)> = Vec::with_capacity(1 + lang::UI_LANGS.len() + lang::UI_LANGS_MORE.len());
     from_opts.push(("auto".to_string(), t(tr::FROM_AUTO).to_string()));
@@ -778,7 +799,7 @@ pub fn draw_translate_page(
 
     let engine_opts: Vec<(String, String)> = ["offline", "google", "microsoft", "deepl", "deeplx", "openai"]
         .into_iter()
-        .map(|k| (k.to_string(), engine_label(k, &tr_now, lang_code)))
+        .map(|k| (k.to_string(), engine_label(k, &st.tr_settings, lang_code)))
         .collect();
 
     let layout_opts: Vec<(String, String)> = vec![
@@ -1088,16 +1109,29 @@ pub fn draw_translate_page(
             // 「更多语言包」官方目录子区
             if st.catalog_open {
                 ui.separator();
-                match st.catalog.clone() {
-                    CatalogState::NotFetched => {}
-                    CatalogState::Fetching => {
+                enum CatKind<'a> {
+                    None,
+                    Fetching,
+                    Failed(&'a str),
+                    Loaded,
+                }
+                let cat_kind = match &st.catalog {
+                    CatalogState::NotFetched => CatKind::None,
+                    CatalogState::Fetching => CatKind::Fetching,
+                    CatalogState::Failed(e) => CatKind::Failed(e.as_str()),
+                    CatalogState::Loaded(_) => CatKind::Loaded,
+                };
+                match cat_kind {
+                    CatKind::None => {}
+                    CatKind::Fetching => {
                         ui.text(t(tr::MODELS_FETCHING)).text_sm().muted();
                     }
-                    CatalogState::Failed(e) => {
+                    CatKind::Failed(e) => {
+                        let err_msg = e.to_string();
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             let danger = ui.theme().danger;
                             ui.text(
-                                i18n::ts(lang_code, tr::MODELS_FETCH_FAILED).replace("{p}", &e),
+                                i18n::ts(lang_code, tr::MODELS_FETCH_FAILED).replace("{p}", &err_msg),
                             )
                             .text_sm()
                             .text_color(danger);
@@ -1106,70 +1140,85 @@ pub fn draw_translate_page(
                             }
                         });
                     }
-                    CatalogState::Loaded(entries) => {
-                        let mut rows = catalog_rows(&entries, &st.installed);
-                        for r in &mut rows {
-                            r.version_text =
-                                i18n::ts(lang_code, tr::MODELS_VERSION).replace("{p}", &r.version);
-                            r.busy = st.busy_key.as_deref() == Some(r.entry.key.as_str());
-                            if let Some((_, d, total)) =
-                                st.prog.as_ref().filter(|(k, _, _)| k == &r.entry.key)
-                            {
-                                r.has_prog = true;
-                                if let Some(tot) = total.filter(|&x| x > 0) {
-                                    r.pct = (*d).min(tot) * 100 / tot;
-                                    r.prog_text = i18n::ts(lang_code, tr::MODELS_DOWNLOADING)
-                                        .replace("{p1}", &mb_of(*d).to_string())
-                                        .replace("{p2}", &mb_of(tot).to_string());
-                                } else {
-                                    r.prog_text = format!("{} MB", mb_of(*d));
-                                }
+                    CatKind::Loaded => {
+                        let cache_valid = st.catalog_cache.as_ref().is_some_and(|(cr, ir, _)| {
+                            *cr == st.catalog_rev && *ir == st.installed_rev
+                        });
+                        if !cache_valid {
+                            if let CatalogState::Loaded(entries) = &st.catalog {
+                                let built = catalog_rows(entries, &st.installed);
+                                st.catalog_cache =
+                                    Some((st.catalog_rev, st.installed_rev, built));
                             }
-                            r.err = st
-                                .model_err
-                                .as_ref()
-                                .and_then(|(k, e, kind)| {
-                                    (!matches!(kind, ModelErrKind::Delete) && k == &r.entry.key)
-                                        .then(|| {
-                                            i18n::ts(lang_code, tr::MODELS_FAILED).replace("{p}", e)
-                                        })
-                                })
-                                .unwrap_or_default();
                         }
                         let mut dl_entry: Option<CatalogEntry> = None;
-                        ui.scroll().h(200).w_fill().children(|ui| {
-                            ui.column().w_fill().gap(6).children(|ui| {
-                                for r in rows {
-                                    ui.key(("tr-cat", r.entry.key.clone()), |ui| {
-                                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                            ui.text(r.label).font_semibold();
-                                            ui.text(r.version_text).text_sm().muted();
-                                            ui.spacer();
-                                            if r.installed {
-                                                ui.badge(t(tr::MODELS_INSTALLED)).success();
-                                            } else if r.busy && r.has_prog {
-                                                if r.pct > 0 {
-                                                    ui.progress(r.pct as f64 / 100.0).w(120);
+                        if let Some((_, _, rows)) = st.catalog_cache.as_mut() {
+                            for r in rows.iter_mut() {
+                                r.version_text = i18n::ts(lang_code, tr::MODELS_VERSION)
+                                    .replace("{p}", &r.version);
+                                r.busy = st.busy_key.as_deref() == Some(r.entry.key.as_str());
+                                r.has_prog = false;
+                                r.pct = 0;
+                                r.prog_text.clear();
+                                if let Some((_, d, total)) =
+                                    st.prog.as_ref().filter(|(k, _, _)| k == &r.entry.key)
+                                {
+                                    r.has_prog = true;
+                                    if let Some(tot) = total.filter(|&x| x > 0) {
+                                        r.pct = (*d).min(tot) * 100 / tot;
+                                        r.prog_text = i18n::ts(lang_code, tr::MODELS_DOWNLOADING)
+                                            .replace("{p1}", &mb_of(*d).to_string())
+                                            .replace("{p2}", &mb_of(tot).to_string());
+                                    } else {
+                                        r.prog_text = format!("{} MB", mb_of(*d));
+                                    }
+                                }
+                                r.err = st
+                                    .model_err
+                                    .as_ref()
+                                    .and_then(|(k, e, kind)| {
+                                        (!matches!(kind, ModelErrKind::Delete) && k == &r.entry.key)
+                                            .then(|| {
+                                                i18n::ts(lang_code, tr::MODELS_FAILED)
+                                                    .replace("{p}", e)
+                                            })
+                                    })
+                                    .unwrap_or_default();
+                            }
+                            ui.scroll().h(200).w_fill().children(|ui| {
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    for r in rows.iter() {
+                                        ui.key(("tr-cat", r.entry.key.as_str()), |ui| {
+                                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                                ui.text(&r.label).font_semibold();
+                                                ui.text(&r.version_text).text_sm().muted();
+                                                ui.spacer();
+                                                if r.installed {
+                                                    ui.badge(t(tr::MODELS_INSTALLED)).success();
+                                                } else if r.busy && r.has_prog {
+                                                    if r.pct > 0 {
+                                                        ui.progress(r.pct as f64 / 100.0).w(120);
+                                                    }
+                                                    ui.text(&r.prog_text).text_sm().muted();
+                                                } else if ui
+                                                    .button(t(tr::MODELS_DOWNLOAD))
+                                                    .small()
+                                                    .outline()
+                                                    .disabled(any_busy)
+                                                    .clicked()
+                                                {
+                                                    dl_entry = Some(r.entry.clone());
                                                 }
-                                                ui.text(r.prog_text).text_sm().muted();
-                                            } else if ui
-                                                .button(t(tr::MODELS_DOWNLOAD))
-                                                .small()
-                                                .outline()
-                                                .disabled(any_busy)
-                                                .clicked()
-                                            {
-                                                dl_entry = Some(r.entry.clone());
+                                            });
+                                            if !r.err.is_empty() {
+                                                let danger = ui.theme().danger;
+                                                ui.text(&r.err).text_sm().text_color(danger);
                                             }
                                         });
-                                        if !r.err.is_empty() {
-                                            let danger = ui.theme().danger;
-                                            ui.text(r.err).text_sm().text_color(danger);
-                                        }
-                                    });
-                                }
+                                    }
+                                });
                             });
-                        });
+                        }
                         if let Some(entry) = dl_entry {
                             st.start_catalog_download(entry, bus);
                         }
