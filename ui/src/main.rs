@@ -201,6 +201,7 @@ struct SettingsForm {
     close_action: String,
     notify: bool,
     sound: bool,
+    hide_on_capture: bool,
     ignore_text: String,
     log_show: bool,
     log_text: String,
@@ -238,6 +239,7 @@ impl SettingsForm {
             },
             notify: s.notify,
             sound: s.sound,
+            hide_on_capture: s.hide_on_capture,
             ignore_text: s.ignore_rules.join("\n"),
             log_show: false,
             log_text: String::new(),
@@ -297,6 +299,7 @@ struct RumiApp {
     reopen_main_token: Option<String>,
     picker_capturing: bool,
     picker_window_open: bool,
+    native_capture_hidden: bool,
     last_normal_size: (f32, f32),
     last_monitor_bounds: Option<Rect>,
     last_picker_area: Option<Rect>,
@@ -387,6 +390,7 @@ impl RumiApp {
             reopen_main_token: None,
             picker_capturing: false,
             picker_window_open: false,
+            native_capture_hidden: false,
             last_normal_size: initial_size,
             last_monitor_bounds: None,
             last_picker_area: None,
@@ -624,7 +628,12 @@ impl RumiApp {
     }
 
     fn start_window_list_capture(&mut self) {
-        if self.busy || self.picker_capturing || self.picker_window_open || self.perm_wait.open {
+        if self.busy
+            || self.picker_capturing
+            || self.picker_window_open
+            || self.native_capture_hidden
+            || self.perm_wait.open
+        {
             return;
         }
         if !self.ensure_screen_permission_or_wait(PendingCapture::WindowList) {
@@ -634,7 +643,12 @@ impl RumiApp {
     }
 
     fn start_capture(&mut self, kind: Kind) {
-        if self.busy || self.picker_capturing || self.picker_window_open || self.perm_wait.open {
+        if self.busy
+            || self.picker_capturing
+            || self.picker_window_open
+            || self.native_capture_hidden
+            || self.perm_wait.open
+        {
             return;
         }
         if !self.ensure_screen_permission_or_wait(PendingCapture::Kind(kind)) {
@@ -834,6 +848,12 @@ impl RumiApp {
                     ocr_flow::spawn_grab_builtin_fullscreen(bus);
                 }
             }
+            AppMsg::BeginNativeCaptureHidden => {
+                if !self.native_capture_hidden && app.windows().contains(&Window::MAIN) {
+                    self.native_capture_hidden = true;
+                    app.close_window(Window::MAIN);
+                }
+            }
             AppMsg::BuiltinPickerReady(res) => {
                 self.picker_capturing = false;
                 match res {
@@ -858,6 +878,7 @@ impl RumiApp {
                 }
             }
             AppMsg::FrameCaptured { frame, label } => {
+                self.native_capture_hidden = false;
                 self.tab = TAB_MAIN;
                 self.status = i18n::filln(
                     i18n::tt(i18n::k::STA_CAP_OK),
@@ -866,10 +887,21 @@ impl RumiApp {
                 self.start_recognize_frame(frame, label);
                 self.request_popup_main(app);
             }
+            AppMsg::CaptureCancelled => {
+                self.busy = false;
+                self.hotkey_capture_pending = false;
+                self.status = i18n::tt(i18n::k::PICKER_CANCEL).to_string();
+                if std::mem::take(&mut self.native_capture_hidden) {
+                    self.request_open_main(None);
+                }
+            }
             AppMsg::CaptureFailed(msg) => {
                 self.busy = false;
                 self.hotkey_capture_pending = false;
                 self.status = msg;
+                if std::mem::take(&mut self.native_capture_hidden) {
+                    self.request_open_main(None);
+                }
             }
             AppMsg::RecognizeDone {
                 frame,
@@ -1078,6 +1110,35 @@ impl RumiApp {
         }
     }
 
+    fn copy_all_results(&mut self, join_sep: &str) {
+        let joined = self.texts.join(join_sep);
+        match copy_text(&joined) {
+            Ok(()) => self.copied_tag = "all".into(),
+            Err(e) => {
+                self.status = format!("{}{e}", i18n::tt(i18n::k::ERR_MARK));
+            }
+        }
+    }
+
+    fn send_results_to_translate(&mut self, join_sep: &str) {
+        let joined = self.texts.join(join_sep);
+        let bus_opt = self.bus.clone();
+        self.translate
+            .prefill_and_maybe_run(joined, true, bus_opt.as_ref());
+        self.tab = TAB_TRANSLATE;
+        if let Some(bus) = &self.bus {
+            self.translate.request_refresh_if_needed(bus);
+        }
+    }
+
+    fn results_join_sep(&self) -> &'static str {
+        if self.layout_sel == "multi_col" {
+            "\n\n"
+        } else {
+            "\n"
+        }
+    }
+
     fn draw_sidebar(&mut self, ui: &mut Ui<'_>) {
         let lang = self.lang.clone();
         let t = |k: &'static str| i18n::ts(&lang, k);
@@ -1094,15 +1155,20 @@ impl RumiApp {
                     ui.heading("Rumi OCR");
                 });
                 ui.sidebar_item(&mut self.tab, TAB_MAIN, t(i18n::k::NAV_RECOGNIZE))
-                    .icon(IconName::Camera);
+                    .icon(IconName::Camera)
+                    .tooltip(shortcut_label("1"));
                 ui.sidebar_item(&mut self.tab, TAB_BATCH, t(i18n::k::NAV_BATCH))
-                    .icon(IconName::Layers);
+                    .icon(IconName::Layers)
+                    .tooltip(shortcut_label("2"));
                 ui.sidebar_item(&mut self.tab, TAB_TRANSLATE, t(translate_ui::tr::NAV))
-                    .icon(IconName::Globe);
+                    .icon(IconName::Globe)
+                    .tooltip(shortcut_label("3"));
                 ui.sidebar_item(&mut self.tab, TAB_PLUGINS, t(i18n::k::NAV_PLUGINS))
-                    .icon(IconName::Package);
+                    .icon(IconName::Package)
+                    .tooltip(shortcut_label("4"));
                 ui.sidebar_item(&mut self.tab, TAB_SETTINGS, t(i18n::k::NAV_SETTINGS))
-                    .icon(IconName::Settings);
+                    .icon(IconName::Settings)
+                    .tooltip(format!("{} / {}", shortcut_label("5"), shortcut_label(",")));
             });
         if self.tab == TAB_TRANSLATE && prev_tab != TAB_TRANSLATE {
             if let Some(bus) = &self.bus {
@@ -1118,7 +1184,7 @@ impl RumiApp {
     }
 
     fn draw_main_tab(&mut self, ui: &mut Ui<'_>) {
-        // Ctrl+V 粘贴识别 / ESC 取消拖选或退出忽略区域编辑
+        // 识别页快捷键：Esc 逐层退出，Cmd/Ctrl+V 粘贴识别，Cmd/Ctrl+Shift+S/F/I/C/T 常用动作
         if ui.key_pressed(Key::Escape) {
             if self.drag_start.is_some() {
                 self.drag_start = None;
@@ -1128,10 +1194,33 @@ impl RumiApp {
                 self.edit_regions = false;
                 self.esc_consumed = true;
                 self.bump_preview();
+            } else if !self.win_picker.open && self.locate.is_some() {
+                self.locate = None;
+                self.esc_consumed = true;
+                self.bump_preview();
             }
         }
         if !self.busy && ui.shortcut_pressed(Shortcut::command('v')) {
             self.start_paste_ocr();
+        }
+        if !self.busy && !self.win_picker.open && !self.perm_wait.open {
+            if ui.shortcut_pressed(Shortcut::command('s').shift()) {
+                self.start_capture(Kind::Region);
+            } else if ui.shortcut_pressed(Shortcut::command('f').shift()) {
+                self.start_capture(Kind::Full);
+            } else if ui.shortcut_pressed(Shortcut::command('i').shift()) {
+                self.edit_regions = !self.edit_regions;
+                self.drag_start = None;
+                self.bump_preview();
+            } else if !self.texts.is_empty() && ui.shortcut_pressed(Shortcut::command('c').shift())
+            {
+                let sep = self.results_join_sep();
+                self.copy_all_results(sep);
+            } else if !self.texts.is_empty() && ui.shortcut_pressed(Shortcut::command('t').shift())
+            {
+                let sep = self.results_join_sep();
+                self.send_results_to_translate(sep);
+            }
         }
 
         // 识别页拖放单图直接 OCR
@@ -1224,6 +1313,7 @@ impl RumiApp {
                     .button(lbl_full)
                     .icon(IconName::Monitor)
                     .disabled(busy_flag)
+                    .tooltip(shift_shortcut_label("F"))
                     .clicked()
                 {
                     self.start_capture(Kind::Full);
@@ -1239,6 +1329,7 @@ impl RumiApp {
                     .icon(IconName::Crop)
                     .primary()
                     .disabled(busy_flag)
+                    .tooltip(shift_shortcut_label("S"))
                     .clicked()
                 {
                     self.start_capture(Kind::Region);
@@ -1263,7 +1354,7 @@ impl RumiApp {
                     .button(t(i18n::k::BTN_PASTE))
                     .icon(IconName::Clipboard)
                     .disabled(busy_flag)
-                    .tooltip("Ctrl+V")
+                    .tooltip(shortcut_label("V"))
                     .clicked()
                 {
                     self.start_paste_ocr();
@@ -1277,7 +1368,10 @@ impl RumiApp {
                 let ig_btn = ui
                     .button(ig_label)
                     .small()
-                    .tooltip("拖选要忽略的区域，识别前把框内像素置白（持久化，粘贴图同样生效）");
+                    .tooltip(format!(
+                        "拖选要忽略的区域，识别前把框内像素置白（持久化，粘贴图同样生效） ({})",
+                        shift_shortcut_label("I")
+                    ));
                 let ig_clicked = if self.edit_regions {
                     ig_btn.danger().clicked()
                 } else {
@@ -1387,16 +1481,10 @@ impl RumiApp {
                                 .small()
                                 .outline()
                                 .disabled(busy_flag || self.texts.is_empty())
+                                .tooltip(shift_shortcut_label("T"))
                                 .clicked()
                             {
-                                let joined = self.texts.join(join_sep);
-                                let bus_opt = self.bus.clone();
-                                self.translate
-                                    .prefill_and_maybe_run(joined, true, bus_opt.as_ref());
-                                self.tab = TAB_TRANSLATE;
-                                if let Some(bus) = &self.bus {
-                                    self.translate.request_refresh_if_needed(bus);
-                                }
+                                self.send_results_to_translate(join_sep);
                             }
                             if ui
                                 .button(t(i18n::k::BTN_COPY_ALL))
@@ -1404,16 +1492,10 @@ impl RumiApp {
                                 .small()
                                 .outline()
                                 .disabled(busy_flag || self.texts.is_empty())
+                                .tooltip(shift_shortcut_label("C"))
                                 .clicked()
                             {
-                                let joined = self.texts.join(join_sep);
-                                match copy_text(&joined) {
-                                    Ok(()) => self.copied_tag = "all".into(),
-                                    Err(e) => {
-                                        self.status =
-                                            format!("{}{e}", i18n::tt(i18n::k::ERR_MARK));
-                                    }
-                                }
+                                self.copy_all_results(join_sep);
                             }
                         });
                         ui.separator();
@@ -2036,6 +2118,8 @@ impl RumiApp {
                     .tooltip(t(i18n::k::SET_NOTIFY_HINT));
                 ui.checkbox(&mut self.form.sound, t(i18n::k::SET_SOUND))
                     .tooltip(t(i18n::k::SET_SOUND_HINT));
+                ui.checkbox(&mut self.form.hide_on_capture, t(i18n::k::SET_HIDE_ON_CAPTURE))
+                    .tooltip(t(i18n::k::SET_HIDE_ON_CAPTURE_HINT));
 
                 ui.separator();
                 ui.text(t(i18n::k::SET_IGNORE)).font_semibold().text_sm();
@@ -2126,7 +2210,12 @@ impl RumiApp {
                 });
 
                 ui.row().gap(8).children(|ui| {
-                    if ui.button(t(i18n::k::SET_SAVE)).primary().clicked() {
+                    if ui
+                        .button(t(i18n::k::SET_SAVE))
+                        .primary()
+                        .tooltip(shortcut_label("S"))
+                        .clicked()
+                    {
                         self.save_settings_form(ui);
                     }
                     if ui.button(t(i18n::k::SET_EFFECT)).outline().clicked() {
@@ -2135,6 +2224,10 @@ impl RumiApp {
                 });
             });
         });
+        if !self.win_picker.open && !self.perm_wait.open && ui.shortcut_pressed(Shortcut::command('s'))
+        {
+            self.save_settings_form(ui);
+        }
     }
 
     fn save_settings_form(&mut self, ui: &mut Ui<'_>) {
@@ -2174,6 +2267,7 @@ impl RumiApp {
                 sound_v,
                 &picker_v,
             );
+            st.hide_on_capture = self.form.hide_on_capture;
             st.translate.engine = self.form.tr_engine.clone();
             st.translate.compute = self.form.tr_compute.clone();
             st.translate.polish = self.form.tr_polish;
@@ -2277,6 +2371,16 @@ impl App for RumiApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         // 独立全屏冻结帧选择器窗口
         if ui.window() == picker::picker_window() {
+            if ui.shortcut_pressed(close_window_shortcut(cfg!(target_os = "macos"))) {
+                ocr_flow::picker_frame_clear();
+                self.picker_state.reset(None);
+                self.picker_window_open = false;
+                self.busy = false;
+                self.status = i18n::tt(i18n::k::PICKER_CANCEL).to_string();
+                self.request_open_main(None);
+                ui.close_window();
+                return;
+            }
             match picker::draw_picker_ui(ui, &mut self.picker_state) {
                 picker::PickerAction::None => {}
                 picker::PickerAction::Cancel => {
@@ -2324,7 +2428,53 @@ impl App for RumiApp {
             self.draw_app_shell(ui, div_border);
         });
 
-        if resolve_main_escape(
+        // 全局窗口与导航快捷键（退出 / 关闭 / macOS 最小化 / Cmd+Ctrl+1..5 与 , 切页）
+        let quit_shortcut_pressed = ui.shortcut_pressed(Shortcut::command('q'));
+        let close_shortcut_pressed = ui.shortcut_pressed(close_window_shortcut(cfg!(target_os = "macos")));
+        let minimize_shortcut_pressed =
+            cfg!(target_os = "macos") && ui.shortcut_pressed(Shortcut::command('m'));
+        if quit_shortcut_pressed {
+            save_window_state(self.last_normal_size);
+            self.should_quit = true;
+            logger::info("window", "[window] 退出快捷键 → 退出程序".into());
+            ui.close_window();
+            return;
+        }
+        if !modal_was_open {
+            for ch in ['1', '2', '3', '4', '5', ','] {
+                if ui.shortcut_pressed(Shortcut::command(ch)) {
+                    if let Some(target_tab) = tab_shortcut_target(ch) {
+                        if self.tab != target_tab {
+                            self.tab = target_tab;
+                            if target_tab == TAB_TRANSLATE {
+                                if let Some(bus) = &self.bus {
+                                    self.translate.request_refresh_if_needed(bus);
+                                }
+                            } else if target_tab == TAB_PLUGINS {
+                                if let Some(bus) = &self.bus {
+                                    self.plugins
+                                        .request_load_if_needed(bus, &mut self.page_status);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if minimize_shortcut_pressed {
+            ui.minimize_window();
+        } else if close_shortcut_pressed {
+            self.hidden_to_tray = false;
+            save_window_state(self.last_normal_size);
+            if resolve_close_shortcut_should_quit(settings::get().close_to_tray, self.tray.is_some())
+            {
+                logger::info("window", "[window] 关闭快捷键 → 退出程序".into());
+                self.should_quit = true;
+            } else {
+                logger::info("window", "[window] 关闭快捷键 → 隐藏到托盘".into());
+            }
+            ui.close_window();
+        } else if resolve_main_escape(
             ui.key_pressed(Key::Escape),
             self.esc_consumed,
             modal_was_open,
@@ -2536,7 +2686,9 @@ impl App for RumiApp {
                     match id.as_str() {
                         tray::ID_SHOW => self.request_open_main(None),
                         tray::ID_OCR => {
-                            self.request_open_main(None);
+                            if !settings::get().hide_on_capture {
+                                self.request_open_main(None);
+                            }
                             self.start_capture(Kind::Region);
                         }
                         tray::ID_BATCH => {
@@ -2616,6 +2768,7 @@ impl App for RumiApp {
             app.quit();
         } else if app.windows().is_empty()
             && !self.picker_capturing
+            && !self.native_capture_hidden
             && !self.reopen_main
             && !self.reopen_main_after_close
             && !(self.hidden_to_tray && self.tray.is_some())
@@ -2642,6 +2795,59 @@ fn should_remember_normal_size(
         }
     }
     true
+}
+
+/// 平台主修饰键展示文本（macOS 为 ⌘，其余为 Ctrl+）。
+pub fn shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+/// 平台主修饰键 + Shift 展示文本（macOS 为 ⌘⇧，其余为 Ctrl+Shift+）。
+pub fn shift_shortcut_label(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘⇧{key}")
+    } else {
+        format!("Ctrl+Shift+{key}")
+    }
+}
+
+/// 平台回车快捷键展示文本（macOS 为 ⌘↵，其余为 Ctrl+Enter）。
+pub fn enter_shortcut_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "⌘↵"
+    } else {
+        "Ctrl+Enter"
+    }
+}
+
+/// Cmd/Ctrl + 1..5 与 `,` 映射为侧栏对应 Tab。
+fn tab_shortcut_target(ch: char) -> Option<usize> {
+    match ch {
+        '1' => Some(TAB_MAIN),
+        '2' => Some(TAB_BATCH),
+        '3' => Some(TAB_TRANSLATE),
+        '4' => Some(TAB_PLUGINS),
+        '5' | ',' => Some(TAB_SETTINGS),
+        _ => None,
+    }
+}
+
+/// 平台关闭窗口快捷键：macOS 为 Command+W，Linux / Windows 为 Alt+F4。
+fn close_window_shortcut(is_macos: bool) -> Shortcut {
+    if is_macos {
+        Shortcut::command('w')
+    } else {
+        Shortcut::new(Key::F4).alt()
+    }
+}
+
+/// 关闭快捷键触发时是否直接退出（遵循 close_to_tray 设置与托盘可用性）。
+fn resolve_close_shortcut_should_quit(close_to_tray: bool, has_tray: bool) -> bool {
+    !close_to_tray || !has_tray
 }
 
 /// 判断主窗口未消费的 Esc 是否应触发隐藏到托盘。
@@ -2733,6 +2939,33 @@ mod tests {
         assert!(!should_remember_normal_size((280.0, 180.0), false, monitor));
         assert!(!should_remember_normal_size((1728.0, 1117.0), false, monitor));
         assert!(should_remember_normal_size((1000.0, 760.0), false, None));
+    }
+
+    #[test]
+    fn tab_shortcut_target_matches_sidebar_order() {
+        assert_eq!(tab_shortcut_target('1'), Some(TAB_MAIN));
+        assert_eq!(tab_shortcut_target('2'), Some(TAB_BATCH));
+        assert_eq!(tab_shortcut_target('3'), Some(TAB_TRANSLATE));
+        assert_eq!(tab_shortcut_target('4'), Some(TAB_PLUGINS));
+        assert_eq!(tab_shortcut_target('5'), Some(TAB_SETTINGS));
+        assert_eq!(tab_shortcut_target(','), Some(TAB_SETTINGS));
+        assert_eq!(tab_shortcut_target('9'), None);
+    }
+
+    #[test]
+    fn close_window_shortcut_matches_platform_convention() {
+        let mac = close_window_shortcut(true);
+        assert_eq!(mac.key, cpui::KeyCode::Char('w'));
+        assert!(!mac.mods.alt);
+
+        let other = close_window_shortcut(false);
+        assert_eq!(other.key, cpui::KeyCode::Named(Key::F4));
+        assert!(other.mods.alt && !other.mods.ctrl && !other.mods.cmd);
+
+        assert!(!resolve_close_shortcut_should_quit(true, true));
+        assert!(resolve_close_shortcut_should_quit(true, false));
+        assert!(resolve_close_shortcut_should_quit(false, true));
+        assert!(resolve_close_shortcut_should_quit(false, false));
     }
 
     #[test]

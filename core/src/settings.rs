@@ -17,6 +17,7 @@ pub const DEFAULT_LANG: &str = "zh_CN";
 pub const DEFAULT_THEME: &str = "light";
 pub const DEFAULT_FRAMELESS: bool = false;
 pub const DEFAULT_CLOSE_TO_TRAY: bool = true;
+pub const DEFAULT_HIDE_ON_CAPTURE: bool = true;
 pub const DEFAULT_PICKER_MODE: &str = "auto";
 pub const DEFAULT_LAYOUT: &str = "by_line";
 pub const ENGINE_NATIVE: &str = "native";
@@ -98,6 +99,7 @@ pub struct Settings {
     pub sound: bool,
     pub frameless: bool,
     pub close_to_tray: bool,
+    pub hide_on_capture: bool,
     pub picker_mode: String,
     /// 翻译配置（旧 config.toml 无 [translate] 段时整段落默认值）
     #[serde(default)]
@@ -185,6 +187,7 @@ impl Default for Settings {
             sound: false,
             frameless: DEFAULT_FRAMELESS,
             close_to_tray: DEFAULT_CLOSE_TO_TRAY,
+            hide_on_capture: DEFAULT_HIDE_ON_CAPTURE,
             picker_mode: DEFAULT_PICKER_MODE.into(),
             translate: TranslateSettings::default(),
         }
@@ -261,6 +264,7 @@ struct CompatSettings {
     sound: Option<bool>,
     frameless: Option<bool>,
     close_to_tray: Option<bool>,
+    hide_on_capture: Option<bool>,
     picker_mode: Option<String>,
     translate: Option<TranslateSettings>,
 }
@@ -358,6 +362,9 @@ impl From<CompatSettings> for Settings {
         }
         if let Some(v) = c.close_to_tray {
             s.close_to_tray = v;
+        }
+        if let Some(v) = c.hide_on_capture {
+            s.hide_on_capture = v;
         }
         if let Some(v) = c.picker_mode {
             s.picker_mode = v;

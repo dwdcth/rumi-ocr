@@ -141,6 +141,8 @@
  "set.saved": "✅ 已保存到 config.toml（热键/端口重启生效）",
  "set.sound": "识别完成提示音",
  "set.sound_hint": "识别完成后播放合成提示音（两短音；无音频设备时静默）",
+ "set.hide_on_capture": "截图时隐藏主窗口",
+ "set.hide_on_capture_hint": "原生区域截图与全屏截图前自动收起主窗口，完成或取消后自动恢复",
  "set.theme": "主题",
  "set.theme_dark": "深色",
  "set.theme_light": "浅色",

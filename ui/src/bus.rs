@@ -58,11 +58,13 @@ pub enum AppMsg {
     ScreenPermissionGranted { seq: u64 },
     ScreenPermissionTimedOut { seq: u64 },
     BeginBuiltinPicker,
+    BeginNativeCaptureHidden,
     BuiltinPickerReady(Result<Frame, String>),
     FrameCaptured {
         frame: Frame,
         label: String,
     },
+    CaptureCancelled,
     CaptureFailed(String),
     RecognizeDone {
         frame: Frame,

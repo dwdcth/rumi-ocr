@@ -903,6 +903,8 @@ pub fn draw_translate_page(
                 }
 
                 ui.spacer();
+                let can_run = !st.running && st.from_sel != "auto" && !st.source.trim().is_empty();
+                let run_shortcut = can_run && ui.shortcut_pressed(cpui::Shortcut::command(cpui::Key::Enter));
                 if ui
                     .button(if st.running && !st.doc_running {
                         t(tr::RUNNING)
@@ -910,8 +912,10 @@ pub fn draw_translate_page(
                         t(tr::RUN)
                     })
                     .primary()
-                    .disabled(st.running || st.from_sel == "auto" || st.source.trim().is_empty())
+                    .disabled(!can_run)
+                    .tooltip(crate::enter_shortcut_label())
                     .clicked()
+                    || run_shortcut
                 {
                     st.start_translate(bus);
                 }
@@ -953,13 +957,17 @@ pub fn draw_translate_page(
                 if !st.elapsed.is_empty() {
                     ui.text(st.elapsed.clone()).text_sm().muted();
                 }
+                let copy_shortcut = !st.result.is_empty()
+                    && ui.shortcut_pressed(cpui::Shortcut::command('c').shift());
                 if ui
                     .button(t(tr::COPY))
                     .icon(IconName::Copy)
                     .small()
                     .outline()
                     .disabled(st.result.is_empty())
+                    .tooltip(crate::shift_shortcut_label("C"))
                     .clicked()
+                    || copy_shortcut
                 {
                     match crate::copy_text(&st.result) {
                         Ok(()) => st.copied_ok = true,

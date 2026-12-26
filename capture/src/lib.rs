@@ -372,17 +372,7 @@ impl Capturer {
                 builtin_picker_needs: false,
                 window_list: false,
             },
-            // xcap：像素层只管"抓"，无原生选区 UI → 冻结帧选择器接手（M 波）。
-            // 窗口枚举是 X11/Win/mac 红利；活动窗口的"焦点判定"（is_focused）在
-            // X11 上依赖 EWMH、易碎，统一走 UI 的"选择窗口"列表面，故
-            // active_window 如实报 false（active_window() 实现保留，见下）。
-            Capturer::Xcap => Caps {
-                fullscreen: true,
-                region_native: false,
-                active_window: false,
-                builtin_picker_needs: true,
-                window_list: true,
-            },
+            Capturer::Xcap => xcap_caps_for(cfg!(target_os = "macos")),
         }
     }
 
@@ -448,11 +438,18 @@ impl Capturer {
             #[cfg(target_os = "linux")]
             Capturer::Portal { .. } => self.portal_shot(true).await,
             Capturer::GrimSlurp => Err(Error::Backend("slurp 待实现（本机无 grim）".into())),
-            // xcap 无选区 UI：调用方应按 caps.region_native=false 走内置冻结帧
-            // 选择器；误调用时给出明确指向而不是静默错路。
-            Capturer::Xcap => Err(Error::Backend(
-                "xcap 后端不提供原生选区（caps.region_native=false），应由内置冻结帧选择器接手".into(),
-            )),
+            // macOS 走系统原生 `/usr/sbin/screencapture -i -x -o`（实时十字准星、空格切窗口、
+            // 多屏与 Esc 取消，无需先抓全屏冻结帧）；其余平台 xcap 无原生选区 UI。
+            Capturer::Xcap => {
+                #[cfg(target_os = "macos")]
+                {
+                    macos_screencapture_region()
+                }
+                #[cfg(not(target_os = "macos"))]
+                Err(Error::Backend(
+                    "xcap 后端不提供原生选区（caps.region_native=false），应由内置冻结帧选择器接手".into(),
+                ))
+            }
         }
     }
 
@@ -718,6 +715,69 @@ fn xcap_monitor_info(m: &xcap::Monitor) -> Result<MonitorInfo> {
     })
 }
 
+/// xcap 能力位（macOS 启用原生 `/usr/sbin/screencapture -i -x -o` 交互选区）。
+fn xcap_caps_for(is_macos: bool) -> Caps {
+    Caps {
+        fullscreen: true,
+        region_native: is_macos,
+        active_window: false,
+        builtin_picker_needs: !is_macos,
+        window_list: true,
+    }
+}
+
+/// 临时截图文件 RAII 守卫（确保退出时自动删除）。
+#[cfg(target_os = "macos")]
+struct TempShotGuard(std::path::PathBuf);
+
+#[cfg(target_os = "macos")]
+impl TempShotGuard {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        Self(std::env::temp_dir().join(format!(
+            "rumi-screencapture-{}-{n}.png",
+            std::process::id()
+        )))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for TempShotGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// macOS 原生交互式选区截图（`/usr/sbin/screencapture -i -x -o <tmp.png>`）：
+/// - `-i`：实时十字准星选区，按空格一键切换点选任意窗口，支持多显示器，Esc 取消；
+/// - `-x`：静音（提示音由应用控制）；
+/// - `-o`：窗口模式去阴影，OCR 更干净。
+#[cfg(target_os = "macos")]
+fn macos_screencapture_region() -> Result<Frame> {
+    ensure_macos_screen_permission()?;
+    let guard = TempShotGuard::new();
+    let path_str = guard.0.to_string_lossy().into_owned();
+    let output = std::process::Command::new("/usr/sbin/screencapture")
+        .args(["-i", "-x", "-o", &path_str])
+        .output()
+        .map_err(|e| Error::Backend(format!("screencapture 启动失败: {e}")))?;
+
+    let has_file = std::fs::metadata(&guard.0)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+    if output.status.success() && has_file {
+        return decode::png_file_to_frame(&path_str);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !stderr.is_empty() {
+        Err(Error::Denied(format!("screencapture: {stderr}")))
+    } else {
+        Err(Error::Denied("用户取消选区".into()))
+    }
+}
+
 /// 窗口列表过滤决策（纯函数可测）：丢弃最小化 / 无标题 / 零尺寸窗口——
 /// 三者都无法作为有意义的捕获目标出现在选择列表里。
 fn should_list_window(title: &str, minimized: bool, width: u32, height: u32) -> bool {
@@ -852,18 +912,21 @@ mod tests {
         assert_eq!(at(1, 1), [1, 10, 7, 255]);
     }
 
-    /// M 波能力位：xcap 声明"无原生选区 + 内置选择器接管 + 窗口枚举可用"；
-    /// 构造无需显示（GrimSlurp 同理），可离线断言。
+    /// M 波能力位：macOS 启用原生 screencapture，其余平台 xcap 走内置冻结帧选择器；
+    /// 窗口枚举全平台可用。
     #[test]
     fn xcap_caps_need_builtin_picker_and_expose_window_list() {
+        let mac = xcap_caps_for(true);
+        assert!(mac.fullscreen && mac.region_native && !mac.builtin_picker_needs && mac.window_list);
+        assert!(!mac.active_window);
+
+        let other = xcap_caps_for(false);
+        assert!(other.fullscreen && !other.region_native && other.builtin_picker_needs && other.window_list);
+        assert!(!other.active_window);
+
         let c = Capturer::Xcap;
         assert_eq!(c.id(), "xcap");
-        let caps = c.caps();
-        assert!(caps.fullscreen);
-        assert!(!caps.region_native, "xcap 无选区 UI，冻结帧选择器接手");
-        assert!(!caps.active_window, "窗口捕获统一走 list_windows 选择器");
-        assert!(caps.builtin_picker_needs, "region_native=false 时 UI 自动走内置选择器");
-        assert!(caps.window_list, "X11/Win/mac 的窗口枚举红利");
+        assert_eq!(c.caps(), xcap_caps_for(cfg!(target_os = "macos")));
 
         // 对照组：原生选区存在的后端不接管（UI 不会被误导）
         assert!(!Capturer::GrimSlurp.caps().builtin_picker_needs);

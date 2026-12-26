@@ -141,6 +141,8 @@
  "set.saved": "✅ Saved to config.toml (hotkey/port apply after restart)",
  "set.sound": "Chime on finish",
  "set.sound_hint": "Play a synthesized chime when recognition completes (silent if no audio device)",
+ "set.hide_on_capture": "Hide main window during capture",
+ "set.hide_on_capture_hint": "Automatically hide the main window before native region or full-screen capture, and restore it when done or cancelled",
  "set.theme": "Theme",
  "set.theme_dark": "Dark",
  "set.theme_light": "Light",

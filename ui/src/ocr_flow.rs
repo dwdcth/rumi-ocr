@@ -609,6 +609,11 @@ pub fn spawn_capture(bus: UiBus, kind: Kind) {
                 return;
             }
         }
+        // 原生区域 / 全屏截图前按开关收起主窗口（避免挡住目标区域或把自身截进去）
+        if matches!(kind, Kind::Region | Kind::Full) && crate::settings::get().hide_on_capture {
+            bus.send(AppMsg::BeginNativeCaptureHidden);
+            std::thread::sleep(PICKER_HIDE_SETTLE);
+        }
         let result = futures::executor::block_on(async {
             match kind {
                 Kind::Full => cap.fullscreen().await,
@@ -621,6 +626,10 @@ pub fn spawn_capture(bus: UiBus, kind: Kind) {
                 frame,
                 label: kind.label().to_string(),
             }),
+            Err(rumi_capture::Error::Denied(_)) => {
+                crate::logger::info("ocr", format!("[ocr] 用户取消或拒绝捕获 kind={kind:?}"));
+                bus.send(AppMsg::CaptureCancelled);
+            }
             Err(e) => {
                 let msg = i18n::filln(
                     i18n::tt(i18n::k::STA_CAP_FAIL),

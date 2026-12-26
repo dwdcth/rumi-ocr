@@ -186,6 +186,8 @@ pub mod k {
     pub const SET_NOTIFY_HINT: &str = "set.notify_hint";
     pub const SET_SOUND: &str = "set.sound";
     pub const SET_SOUND_HINT: &str = "set.sound_hint";
+    pub const SET_HIDE_ON_CAPTURE: &str = "set.hide_on_capture";
+    pub const SET_HIDE_ON_CAPTURE_HINT: &str = "set.hide_on_capture_hint";
     pub const SET_IGNORE: &str = "set.ignore";
     pub const SET_IGNORE_HINT: &str = "set.ignore_hint";
     pub const SET_SAVE: &str = "set.save";

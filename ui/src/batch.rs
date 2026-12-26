@@ -506,11 +506,14 @@ pub fn draw_batch_page(
             {
                 ui.show_file_dialog("batch-pick-folder", FileDialog::open_folder());
             }
+            let start_shortcut = !busy_v && !files_empty && ui.shortcut_pressed(cpui::Shortcut::command(cpui::Key::Enter));
             if ui
                 .button(&btn_start)
                 .primary()
                 .disabled(busy_v || files_empty)
+                .tooltip(crate::enter_shortcut_label())
                 .clicked()
+                || start_shortcut
             {
                 *busy = true;
                 state.results = None;
