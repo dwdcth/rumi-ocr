@@ -76,6 +76,7 @@
  "layout.by_line": "By line",
  "layout.label": "Layout parsing",
  "layout.merge_para": "Merge into paragraph",
+ "layout.multi_col": "Multi-column",
  "layout.natural_para": "Natural paragraphs",
  "locate.tip": "Click this number to locate the line in the image (click again to dismiss); the ⧉ button copies the line",
  "main.editable_hint": "Tip: Click a line number to locate on image, copy icon per line, text is editable",

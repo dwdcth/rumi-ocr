@@ -887,6 +887,7 @@ mod tests {
             ("by_line", Layout::ByLine),
             ("merge_para", Layout::MergePara),
             ("natural_para", Layout::NaturalPara),
+            ("multi_col", Layout::MultiCol),
         ] {
             assert_eq!(parse_layout(key), layout);
             assert_eq!(layout_key(layout), key);

@@ -1,10 +1,12 @@
 //! 识别后处理（P2 #11 排版解析 + #12 忽略规则）：纯函数，无引擎依赖。
 //!
-//! 对齐 Umi-OCR 的"排版解析"三种输出策略：
+//! 对齐 Umi-OCR 的"排版解析"输出策略，并扩展多栏分块：
 //! - [`Layout::ByLine`]：逐行输出（默认，等于不合并）；
 //! - [`Layout::MergePara`]：全部行合并成一个段落；
 //! - [`Layout::NaturalPara`]：按行间垂直间距聚类分段（间距 > 行高 × 0.8 视为分段），
-//!   段内合并规则与 MergePara 相同。
+//!   段内合并规则与 MergePara 相同；
+//! - [`Layout::MultiCol`]：递归 X-Y Cut 按竖向空白沟槽切分双列/多列（自动兼容跨栏标题/页脚），
+//!   每栏输出为一条结果，栏内按视觉行从上到下、同行从左到右排列并保留换行。
 //!
 //! 合并拼接规则：两段文本相连时，若前段末字符与后段首字符**都是 CJK**
 //! （统一表意文字 / 假名 / 谚文 / 中文标点 / 全角形式）则直接相连，
@@ -17,7 +19,7 @@
 use crate::OcrLine;
 use regex::Regex;
 
-/// 排版解析策略（Umi"文本后处理"的三种输出）。
+/// 排版解析策略（Umi"文本后处理"输出策略 + 多栏分块）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Layout {
     /// 逐行输出（默认）
@@ -27,6 +29,8 @@ pub enum Layout {
     MergePara,
     /// 按行垂直间距聚类分段
     NaturalPara,
+    /// 递归 X-Y Cut 双列/多列按栏分块（每栏一条，栏内保留换行）
+    MultiCol,
 }
 
 /// 后处理规则（忽略规则）。
@@ -69,14 +73,26 @@ pub fn postprocess(lines: &[OcrLine], layout: Layout, rules: &PostRules) -> Proc
         })
         .collect();
 
-    let groups: Vec<Vec<usize>> = match layout {
-        Layout::ByLine => kept.iter().map(|(i, _)| vec![*i]).collect(),
+    let (groups, texts): (Vec<Vec<usize>>, Vec<String>) = match layout {
+        Layout::ByLine => {
+            let gs: Vec<Vec<usize>> = kept.iter().map(|(i, _)| vec![*i]).collect();
+            let ts = gs
+                .iter()
+                .map(|g| join_paragraph(g.iter().map(|&i| lines[i].text.as_str())))
+                .collect();
+            (gs, ts)
+        }
         Layout::MergePara => {
-            if kept.is_empty() {
+            let gs: Vec<Vec<usize>> = if kept.is_empty() {
                 Vec::new()
             } else {
                 vec![kept.iter().map(|(i, _)| *i).collect()]
-            }
+            };
+            let ts = gs
+                .iter()
+                .map(|g| join_paragraph(g.iter().map(|&i| lines[i].text.as_str())))
+                .collect();
+            (gs, ts)
         }
         Layout::NaturalPara => {
             let mut gs: Vec<Vec<usize>> = Vec::new();
@@ -88,14 +104,14 @@ pub fn postprocess(lines: &[OcrLine], layout: Layout, rules: &PostRules) -> Proc
                     gs.push(vec![*idx]);
                 }
             }
-            gs
+            let ts = gs
+                .iter()
+                .map(|g| join_paragraph(g.iter().map(|&i| lines[i].text.as_str())))
+                .collect();
+            (gs, ts)
         }
+        Layout::MultiCol => split_columns_with_text(&kept),
     };
-
-    let texts: Vec<String> = groups
-        .iter()
-        .map(|g| join_paragraph(g.iter().map(|&i| lines[i].text.as_str())))
-        .collect();
 
     Processed { texts, ignored, bad_regex, groups }
 }
@@ -150,6 +166,345 @@ fn line_y_extent(b: &[[f32; 2]; 4]) -> (f32, f32) {
     let min = ys.iter().cloned().fold(f32::INFINITY, f32::min);
     let max = ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     (min, max)
+}
+
+#[derive(Clone, Copy)]
+struct BoxItem<'a> {
+    orig_idx: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    text: &'a str,
+}
+
+impl BoxItem<'_> {
+    fn cx(self) -> f32 {
+        (self.x0 + self.x1) * 0.5
+    }
+    fn cy(self) -> f32 {
+        (self.y0 + self.y1) * 0.5
+    }
+    fn h(self) -> f32 {
+        (self.y1 - self.y0).max(0.0)
+    }
+}
+
+fn box_item<'a>(orig_idx: usize, line: &'a OcrLine) -> BoxItem<'a> {
+    let xs = [
+        line.r#box[0][0],
+        line.r#box[1][0],
+        line.r#box[2][0],
+        line.r#box[3][0],
+    ];
+    let ys = [
+        line.r#box[0][1],
+        line.r#box[1][1],
+        line.r#box[2][1],
+        line.r#box[3][1],
+    ];
+    BoxItem {
+        orig_idx,
+        x0: xs.into_iter().fold(f32::INFINITY, f32::min),
+        y0: ys.into_iter().fold(f32::INFINITY, f32::min),
+        x1: xs.into_iter().fold(f32::NEG_INFINITY, f32::max),
+        y1: ys.into_iter().fold(f32::NEG_INFINITY, f32::max),
+        text: line.text.as_str(),
+    }
+}
+
+fn median_height(items: &[BoxItem<'_>]) -> f32 {
+    let mut hs: Vec<f32> = items.iter().map(|it| it.h()).filter(|&h| h > 0.0).collect();
+    if hs.is_empty() {
+        return 1.0;
+    }
+    hs.sort_by(f32::total_cmp);
+    hs[hs.len() / 2]
+}
+
+fn merge_intervals(mut intervals: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    if intervals.is_empty() {
+        return Vec::new();
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged = vec![intervals[0]];
+    for (s, e) in intervals.into_iter().skip(1) {
+        let last = merged.last_mut().expect("merged 非空");
+        if s <= last.1 {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    merged
+}
+
+/// 按中心 Y 聚类计算不同视觉行数（用于避免单行宽间距键值对被误切为双栏）。
+fn distinct_y_rows(items: &[BoxItem<'_>], med_h: f32) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    let mut cys: Vec<f32> = items.iter().map(|it| it.cy()).collect();
+    cys.sort_by(f32::total_cmp);
+    let tol = med_h * 0.55;
+    let mut rows = 1usize;
+    let mut row_anchor = cys[0];
+    for cy in cys.into_iter().skip(1) {
+        if cy - row_anchor > tol {
+            rows += 1;
+            row_anchor = cy;
+        }
+    }
+    rows
+}
+
+fn assign_singleton_side(
+    s: BoxItem<'_>,
+    left: &[BoxItem<'_>],
+    right: &[BoxItem<'_>],
+    med_h: f32,
+) -> bool {
+    let row_tol = med_h * 0.6;
+    let nearest_same_row = |group: &[BoxItem<'_>]| -> Option<f32> {
+        group
+            .iter()
+            .filter(|it| (it.cy() - s.cy()).abs() <= row_tol)
+            .map(|it| {
+                if s.x0 >= it.x1 {
+                    s.x0 - it.x1
+                } else if it.x0 >= s.x1 {
+                    it.x0 - s.x1
+                } else {
+                    0.0
+                }
+            })
+            .min_by(f32::total_cmp)
+    };
+    match (nearest_same_row(left), nearest_same_row(right)) {
+        (Some(dl), Some(dr)) => dl <= dr,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => {
+            let l_edge = left.iter().map(|it| it.x1).fold(f32::NEG_INFINITY, f32::max);
+            let r_edge = right.iter().map(|it| it.x0).fold(f32::INFINITY, f32::min);
+            (s.x0 - l_edge).abs() <= (r_edge - s.x1).abs()
+        }
+    }
+}
+
+fn find_best_x_cut<'a>(
+    items: &[BoxItem<'a>],
+    med_h: f32,
+) -> Option<(Vec<BoxItem<'a>>, Vec<BoxItem<'a>>)> {
+    if items.len() < 4 {
+        return None;
+    }
+    let min_x0 = items.iter().map(|it| it.x0).fold(f32::INFINITY, f32::min);
+    let max_x1 = items.iter().map(|it| it.x1).fold(f32::NEG_INFINITY, f32::max);
+    let span_w = (max_x1 - min_x0).max(0.0);
+    let gutter_thresh = (med_h * 1.1).max(span_w * 0.03);
+
+    // 先聚合 X 投影区间，将孤立的单行角标/短词（仅占 1 项且不与其他行在 X 上重叠）
+    // 暂时抽离，避免角标把主栏沟槽劈成"偏窄的两段"而归错栏；切完再按同行最近邻归回。
+    let all_spans = merge_intervals(items.iter().map(|it| (it.x0, it.x1)).collect());
+    let mut span_counts = vec![0usize; all_spans.len()];
+    for it in items {
+        let cx = it.cx();
+        if let Some(si) = all_spans.iter().position(|&(a, b)| cx >= a && cx <= b) {
+            span_counts[si] += 1;
+        }
+    }
+    let (mut core, mut singletons) = (Vec::new(), Vec::new());
+    for it in items.iter().copied() {
+        let cx = it.cx();
+        let is_singleton = all_spans
+            .iter()
+            .position(|&(a, b)| cx >= a && cx <= b)
+            .is_some_and(|si| span_counts[si] == 1);
+        if is_singleton {
+            singletons.push(it);
+        } else {
+            core.push(it);
+        }
+    }
+    let use_core = core.len() >= 4;
+    let active: &[BoxItem<'a>] = if use_core { &core } else { items };
+    let floating: &[BoxItem<'a>] = if use_core { &singletons } else { &[] };
+
+    let spans = merge_intervals(active.iter().map(|it| (it.x0, it.x1)).collect());
+    let mut best: Option<(f32, Vec<BoxItem<'a>>, Vec<BoxItem<'a>>)> = None;
+    for w in spans.windows(2) {
+        let gap_w = w[1].0 - w[0].1;
+        if gap_w < gutter_thresh {
+            continue;
+        }
+        let x_cut = (w[0].1 + w[1].0) * 0.5;
+        let (left, right): (Vec<_>, Vec<_>) =
+            active.iter().copied().partition(|it| it.cx() < x_cut);
+        if left.len() < 2 || right.len() < 2 {
+            continue;
+        }
+        if distinct_y_rows(&left, med_h) < 2 || distinct_y_rows(&right, med_h) < 2 {
+            continue;
+        }
+        let ly0 = left.iter().map(|it| it.y0).fold(f32::INFINITY, f32::min);
+        let ly1 = left.iter().map(|it| it.y1).fold(f32::NEG_INFINITY, f32::max);
+        let ry0 = right.iter().map(|it| it.y0).fold(f32::INFINITY, f32::min);
+        let ry1 = right.iter().map(|it| it.y1).fold(f32::NEG_INFINITY, f32::max);
+        let y_overlap = (ly1.min(ry1) - ly0.max(ry0)).max(0.0);
+        if y_overlap < med_h * 1.5 {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(bw, _, _)| gap_w > *bw) {
+            best = Some((gap_w, left, right));
+        }
+    }
+    let (_, mut left, mut right) = best?;
+    for s in floating {
+        if assign_singleton_side(*s, &left, &right, med_h) {
+            left.push(*s);
+        } else {
+            right.push(*s);
+        }
+    }
+    Some((left, right))
+}
+
+/// 当整块无竖向沟槽时，抽离宽于 `0.55 * span_w` 的跨栏标题/页脚，
+/// 若剩余正文区域存在有效多栏切分，则按跨栏行把整页切成有序垂直条带。
+fn split_by_spanning_bands<'a>(
+    items: &[BoxItem<'a>],
+    med_h: f32,
+) -> Option<Vec<Vec<BoxItem<'a>>>> {
+    let min_x0 = items.iter().map(|it| it.x0).fold(f32::INFINITY, f32::min);
+    let max_x1 = items.iter().map(|it| it.x1).fold(f32::NEG_INFINITY, f32::max);
+    let span_w = (max_x1 - min_x0).max(0.0);
+    if span_w <= 0.0 {
+        return None;
+    }
+    let wide_thresh = span_w * 0.55;
+    let (mut spanning, mut body): (Vec<_>, Vec<_>) = items
+        .iter()
+        .copied()
+        .partition(|it| (it.x1 - it.x0) > wide_thresh);
+    if spanning.is_empty() || find_best_x_cut(&body, med_h).is_none() {
+        return None;
+    }
+    // 将纵向相邻且同属跨栏区域的行合并成各自独立的带
+    spanning.sort_by(|a, b| a.cy().total_cmp(&b.cy()));
+    let mut bands: Vec<Vec<BoxItem<'a>>> = Vec::new();
+    let mut y_cursor = f32::NEG_INFINITY;
+    for sp in spanning {
+        let mut before = Vec::new();
+        let mut rest = Vec::new();
+        for it in body {
+            if it.cy() >= y_cursor && it.cy() < sp.y0 {
+                before.push(it);
+            } else {
+                rest.push(it);
+            }
+        }
+        body = rest;
+        if !before.is_empty() {
+            bands.push(before);
+        }
+        bands.push(vec![sp]);
+        y_cursor = sp.y1;
+    }
+    if !body.is_empty() {
+        bands.push(body);
+    }
+    if bands.len() <= 1 {
+        return None;
+    }
+    Some(bands)
+}
+
+fn format_column_block(items: &[BoxItem<'_>], med_h: f32) -> (Vec<usize>, String) {
+    let mut sorted = items.to_vec();
+    sorted.sort_by(|a, b| a.cy().total_cmp(&b.cy()).then_with(|| a.x0.total_cmp(&b.x0)));
+    let tol = med_h * 0.55;
+    let mut rows: Vec<(f32, Vec<BoxItem<'_>>)> = Vec::new();
+    for it in sorted {
+        let cy = it.cy();
+        if let Some((row_cy, members)) = rows.last_mut()
+            && (cy - *row_cy).abs() <= tol
+        {
+            let n = members.len() as f32;
+            *row_cy = (*row_cy * n + cy) / (n + 1.0);
+            members.push(it);
+        } else {
+            rows.push((cy, vec![it]));
+        }
+    }
+    let mut group = Vec::with_capacity(items.len());
+    let mut lines_out = Vec::with_capacity(rows.len());
+    for (_, mut members) in rows {
+        members.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let mut row_parts = Vec::with_capacity(members.len());
+        for m in members {
+            group.push(m.orig_idx);
+            if !m.text.is_empty() {
+                row_parts.push(m.text);
+            }
+        }
+        if !row_parts.is_empty() {
+            lines_out.push(row_parts.join(" "));
+        }
+    }
+    (group, lines_out.join("\n"))
+}
+
+fn recursive_xy_cut(
+    items: &[BoxItem<'_>],
+    med_h: f32,
+    depth: usize,
+    out: &mut Vec<(Vec<usize>, String)>,
+) {
+    if items.is_empty() {
+        return;
+    }
+    if items.len() < 4 || depth >= 6 {
+        out.push(format_column_block(items, med_h));
+        return;
+    }
+    if let Some((left, right)) = find_best_x_cut(items, med_h) {
+        recursive_xy_cut(&left, med_h, depth + 1, out);
+        recursive_xy_cut(&right, med_h, depth + 1, out);
+        return;
+    }
+    if let Some(bands) = split_by_spanning_bands(items, med_h) {
+        for band in bands {
+            recursive_xy_cut(&band, med_h, depth + 1, out);
+        }
+        return;
+    }
+    out.push(format_column_block(items, med_h));
+}
+
+/// 递归 X-Y Cut 多栏分块：优先竖向沟槽切分（双列/三列/N 列），无竖向沟槽时
+/// 仅在能暴露出多栏子区域的前提下横向切分（跨栏标题/页脚），栏内保留换行。
+fn split_columns_with_text(kept: &[(usize, &OcrLine)]) -> (Vec<Vec<usize>>, Vec<String>) {
+    if kept.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let items: Vec<BoxItem<'_>> = kept.iter().map(|&(i, l)| box_item(i, l)).collect();
+    let any_valid_box = items.iter().any(|it| it.x1 > it.x0 && it.y1 > it.y0);
+    if !any_valid_box {
+        let group: Vec<usize> = items.iter().map(|it| it.orig_idx).collect();
+        let text = items
+            .iter()
+            .map(|it| it.text)
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (vec![group], vec![text]);
+    }
+    let med_h = median_height(&items);
+    let mut blocks = Vec::new();
+    recursive_xy_cut(&items, med_h, 0, &mut blocks);
+    let (groups, texts) = blocks.into_iter().unzip();
+    (groups, texts)
 }
 
 /// 段内拼接：边界两侧都是 CJK 时直接相连，否则补一个空格；空段跳过。
@@ -316,5 +671,85 @@ mod tests {
     fn empty_input_yields_empty_output() {
         let p = postprocess(&[], Layout::MergePara, &no_rules());
         assert_eq!(p, Processed::default());
+    }
+
+    fn box_line(text: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> OcrLine {
+        OcrLine {
+            text: text.into(),
+            score: 1.0,
+            r#box: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+        }
+    }
+
+    #[test]
+    fn multi_col_splits_two_column_settings_layout() {
+        // 模拟 macOS 系统设置双栏截图（输入故意按 y 混排），
+        // 左栏含同行的 "有软件更新可用" + 角标 "1"，右栏独立。
+        let lines = [
+            box_line("录屏与系统录音", 440.0, 20.0, 620.0, 50.0),
+            box_line("搜索", 50.0, 80.0, 110.0, 108.0),
+            box_line("瞩目", 400.0, 90.0, 460.0, 118.0),
+            box_line("shan tom", 70.0, 140.0, 170.0, 168.0),
+            box_line("BetterDisplay", 400.0, 150.0, 540.0, 178.0),
+            box_line("有软件更新可用", 30.0, 220.0, 180.0, 248.0),
+            box_line("1", 265.0, 222.0, 285.0, 246.0),
+            box_line("Google Chrome", 400.0, 220.0, 560.0, 248.0),
+            box_line("Wi-Fi", 50.0, 290.0, 110.0, 318.0),
+            box_line("Rumi OCR", 400.0, 290.0, 510.0, 318.0),
+            box_line("桌面与程序坞", 50.0, 360.0, 180.0, 388.0),
+            box_line("仅系统录音", 360.0, 365.0, 480.0, 393.0),
+        ];
+        let p = postprocess(&lines, Layout::MultiCol, &no_rules());
+        assert_eq!(p.texts.len(), 2, "应切分为左右 2 栏：{:?}", p.texts);
+        assert_eq!(
+            p.texts[0],
+            "搜索\nshan tom\n有软件更新可用 1\nWi-Fi\n桌面与程序坞"
+        );
+        assert_eq!(
+            p.texts[1],
+            "录屏与系统录音\n瞩目\nBetterDisplay\nGoogle Chrome\nRumi OCR\n仅系统录音"
+        );
+    }
+
+    #[test]
+    fn multi_col_splits_three_columns() {
+        let lines = [
+            box_line("A1", 20.0, 20.0, 120.0, 50.0),
+            box_line("B1", 260.0, 20.0, 360.0, 50.0),
+            box_line("C1", 500.0, 20.0, 600.0, 50.0),
+            box_line("A2", 20.0, 80.0, 120.0, 110.0),
+            box_line("B2", 260.0, 80.0, 360.0, 110.0),
+            box_line("C2", 500.0, 80.0, 600.0, 110.0),
+        ];
+        let p = postprocess(&lines, Layout::MultiCol, &no_rules());
+        assert_eq!(p.texts, vec!["A1\nA2", "B1\nB2", "C1\nC2"]);
+    }
+
+    #[test]
+    fn multi_col_handles_spanning_header_and_footer() {
+        let lines = [
+            box_line("全宽大标题横跨双栏", 40.0, 10.0, 620.0, 46.0),
+            box_line("左1", 40.0, 80.0, 220.0, 110.0),
+            box_line("右1", 400.0, 80.0, 600.0, 110.0),
+            box_line("左2", 40.0, 130.0, 220.0, 160.0),
+            box_line("右2", 400.0, 130.0, 600.0, 160.0),
+            box_line("全宽页脚说明文字", 40.0, 200.0, 620.0, 230.0),
+        ];
+        let p = postprocess(&lines, Layout::MultiCol, &no_rules());
+        assert_eq!(
+            p.texts,
+            vec!["全宽大标题横跨双栏", "左1\n左2", "右1\n右2", "全宽页脚说明文字"]
+        );
+    }
+
+    #[test]
+    fn multi_col_keeps_single_column_as_one_block() {
+        let lines = [
+            box_line("第一行文字", 20.0, 10.0, 220.0, 40.0),
+            box_line("第二行文字", 20.0, 80.0, 220.0, 110.0),
+            box_line("第三行文字", 20.0, 190.0, 220.0, 220.0),
+        ];
+        let p = postprocess(&lines, Layout::MultiCol, &no_rules());
+        assert_eq!(p.texts, vec!["第一行文字\n第二行文字\n第三行文字"]);
     }
 }

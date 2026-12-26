@@ -107,6 +107,7 @@ pub mod k {
     pub const LAYOUT_BY_LINE: &str = "layout.by_line";
     pub const LAYOUT_MERGE: &str = "layout.merge_para";
     pub const LAYOUT_NATURAL: &str = "layout.natural_para";
+    pub const LAYOUT_MULTI_COL: &str = "layout.multi_col";
 
     // 公式模式（J2：识别页工具行开关）
     pub const FORMULA_TOGGLE: &str = "formula.toggle";

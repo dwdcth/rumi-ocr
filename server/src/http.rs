@@ -244,7 +244,7 @@ async fn api_ocr(
             Some(l) => l,
             None => {
                 return umi_error(format!(
-                    "非法 {origin}：{chosen}（可选 by_line / merge_para / natural_para）"
+                    "非法 {origin}：{chosen}（可选 by_line / merge_para / natural_para / multi_col）"
                 ));
             }
         }
@@ -557,7 +557,7 @@ async fn api_settings_set(
         && pipeline::parse_layout_strict(l).is_none()
     {
         return umi_error(format!(
-            "非法 layout：{l}（可选 by_line / merge_para / natural_para）"
+            "非法 layout：{l}（可选 by_line / merge_para / natural_para / multi_col）"
         ));
     }
     if let Some(ref regs) = patch.ignore_regions

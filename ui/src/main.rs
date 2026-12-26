@@ -1173,6 +1173,10 @@ impl RumiApp {
                 ocr_flow::layout_key(rumi_ocr::postprocess::Layout::NaturalPara).to_string(),
                 t(i18n::k::LAYOUT_NATURAL),
             ),
+            (
+                ocr_flow::layout_key(rumi_ocr::postprocess::Layout::MultiCol).to_string(),
+                t(i18n::k::LAYOUT_MULTI_COL),
+            ),
         ];
 
         ui.column().w_fill().gap(12).children(|ui| {
@@ -1290,7 +1294,7 @@ impl RumiApp {
                 if ui
                     .select(&mut self.layout_sel, &layout_opts)
                     .small()
-                    .w(128)
+                    .w(140)
                     .disabled(self.formula_sel)
                     .changed()
                 {
@@ -1354,10 +1358,21 @@ impl RumiApp {
 
                     // 右栏：识别结果列表（逐行可编辑、定位高亮、复制）
                     ui.card().w_fill().p(12).gap(8).children(|ui| {
-                        let count_badge = if self.lang.starts_with("en") {
+                        let count_badge = if self.layout_sel == "multi_col" {
+                            if self.lang.starts_with("en") {
+                                format!("{} cols", self.texts.len())
+                            } else {
+                                format!("{} 栏", self.texts.len())
+                            }
+                        } else if self.lang.starts_with("en") {
                             format!("{} lines", self.texts.len())
                         } else {
                             format!("{} 行", self.texts.len())
+                        };
+                        let join_sep = if self.layout_sel == "multi_col" {
+                            "\n\n"
+                        } else {
+                            "\n"
                         };
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.heading(t(i18n::k::MAIN_RESULTS_HEAD));
@@ -1374,7 +1389,7 @@ impl RumiApp {
                                 .disabled(busy_flag || self.texts.is_empty())
                                 .clicked()
                             {
-                                let joined = self.texts.join("\n");
+                                let joined = self.texts.join(join_sep);
                                 let bus_opt = self.bus.clone();
                                 self.translate
                                     .prefill_and_maybe_run(joined, true, bus_opt.as_ref());
@@ -1391,7 +1406,7 @@ impl RumiApp {
                                 .disabled(busy_flag || self.texts.is_empty())
                                 .clicked()
                             {
-                                let joined = self.texts.join("\n");
+                                let joined = self.texts.join(join_sep);
                                 match copy_text(&joined) {
                                     Ok(()) => self.copied_tag = "all".into(),
                                     Err(e) => {
@@ -1444,7 +1459,7 @@ impl RumiApp {
                                             }
                                         }
                                         if let Some(text_ref) = self.texts.get_mut(idx) {
-                                            let rows = text_ref.lines().count().clamp(1, 4) as u32;
+                                            let rows = text_ref.lines().count().clamp(1, 10) as u32;
                                             ui.textarea(text_ref).multiline(rows).w_fill();
                                         }
                                         if !score.is_empty() {

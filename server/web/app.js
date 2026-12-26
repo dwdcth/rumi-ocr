@@ -74,6 +74,7 @@
       layoutByLine: '按行',
       layoutMergePara: '合并段落',
       layoutNaturalPara: '自然分段',
+      layoutMultiCol: '多栏',
       formulaToggle: '公式 LaTeX',
       withQrToggle: '附带扫码',
       ignoreRulesBtn: '忽略规则',
@@ -250,6 +251,7 @@
       layoutByLine: 'By Line',
       layoutMergePara: 'Merge Para',
       layoutNaturalPara: 'Natural Para',
+      layoutMultiCol: 'Multi-Col',
       formulaToggle: 'Formula LaTeX',
       withQrToggle: 'Scan QR',
       ignoreRulesBtn: 'Ignore Rules',
@@ -405,7 +407,7 @@
     theme: ['auto', 'light', 'dark'].includes(readStorage(STORAGE.theme, 'auto'))
       ? readStorage(STORAGE.theme, 'auto')
       : 'auto',
-    layout: ['by_line', 'merge_para', 'natural_para'].includes(readStorage(STORAGE.layout, 'by_line'))
+    layout: ['by_line', 'merge_para', 'natural_para', 'multi_col'].includes(readStorage(STORAGE.layout, 'by_line'))
       ? readStorage(STORAGE.layout, 'by_line')
       : 'by_line',
     showBoxes: readStorage(STORAGE.showBoxes, '1') !== '0',
@@ -517,7 +519,7 @@
   function itemText(item) {
     if (!item) return '';
     if (item.plainOverride !== null && item.plainOverride !== undefined) return item.plainOverride;
-    return (item.lines || []).map((l) => l.text).join('\n');
+    return (item.lines || []).map((l) => l.text).join(state.layout === 'multi_col' ? '\n\n' : '\n');
   }
 
   function fallbackCopyText(text) {

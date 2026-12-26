@@ -76,6 +76,7 @@
  "layout.by_line": "按行输出",
  "layout.label": "排版解析",
  "layout.merge_para": "合并为段落",
+ "layout.multi_col": "按栏（多列）",
  "layout.natural_para": "自然分段",
  "locate.tip": "点此数字定位该行在图中的位置（再点取消）；行尾 ⧉ 按钮复制本行",
  "main.editable_hint": "提示：点行首数字可在左图定位，行尾图标复制单行，文本框内容可直接编辑",

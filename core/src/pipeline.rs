@@ -118,6 +118,7 @@ pub fn parse_layout_strict(s: &str) -> Option<Layout> {
         "by_line" => Some(Layout::ByLine),
         "merge_para" => Some(Layout::MergePara),
         "natural_para" => Some(Layout::NaturalPara),
+        "multi_col" => Some(Layout::MultiCol),
         _ => None,
     }
 }
@@ -127,6 +128,7 @@ pub fn layout_key(l: Layout) -> &'static str {
         Layout::ByLine => "by_line",
         Layout::MergePara => "merge_para",
         Layout::NaturalPara => "natural_para",
+        Layout::MultiCol => "multi_col",
     }
 }
 
