@@ -28,7 +28,8 @@ mod tray;
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 
 use bus::{AppMsg, UiBus};
 use cpui::{
@@ -154,7 +155,6 @@ fn apply_settings_form(
     ignore_rules: Vec<String>,
     notify: bool,
     sound: bool,
-    frameless: bool,
     picker_mode: &str,
 ) -> (String, String) {
     st.hotkey = hotkey.trim().to_string();
@@ -164,7 +164,7 @@ fn apply_settings_form(
     st.ignore_rules = ignore_rules;
     st.notify = notify;
     st.sound = sound;
-    st.frameless = frameless;
+    st.frameless = false;
     st.picker_mode = picker_mode.to_string();
     (theme.to_string(), lang.to_string())
 }
@@ -199,7 +199,6 @@ struct SettingsForm {
     theme: String,
     picker_mode: String,
     close_action: String,
-    frameless: bool,
     notify: bool,
     sound: bool,
     ignore_text: String,
@@ -237,7 +236,6 @@ impl SettingsForm {
             } else {
                 "quit".to_string()
             },
-            frameless: s.frameless,
             notify: s.notify,
             sound: s.sound,
             ignore_text: s.ignore_rules.join("\n"),
@@ -262,6 +260,23 @@ impl SettingsForm {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingCapture {
+    Kind(Kind),
+    WindowList,
+}
+
+#[derive(Default)]
+struct ScreenPermWaitState {
+    open: bool,
+    need_open_dialog: bool,
+    need_close_dialog: bool,
+    seq: u64,
+    pending: Option<PendingCapture>,
+    cancel: Option<Arc<AtomicBool>>,
+    note: String,
+}
+
 /// 应用主状态（跨窗口关闭/重开常驻内存，即时模式自然保留全部业务状态）。
 struct RumiApp {
     // ── 全局生命周期与平台集成 ──
@@ -283,6 +298,8 @@ struct RumiApp {
     picker_capturing: bool,
     picker_window_open: bool,
     last_normal_size: (f32, f32),
+    last_monitor_bounds: Option<Rect>,
+    last_picker_area: Option<Rect>,
     hotkey_capture_pending: bool,
     reopen_main_after_close: bool,
 
@@ -290,7 +307,6 @@ struct RumiApp {
     tab: usize,
     theme: String,
     lang: String,
-    frameless: bool,
     close_to_tray: bool,
     session: String,
 
@@ -329,6 +345,7 @@ struct RumiApp {
     // ── 子视图 / 弹窗状态 ──
     picker_state: picker::PickerState,
     win_picker: picker::WindowPickerState,
+    perm_wait: ScreenPermWaitState,
     batch: batch::BatchState,
     translate: translate_ui::TranslateState,
     plugins: plugins_ui::PluginsState,
@@ -371,13 +388,14 @@ impl RumiApp {
             picker_capturing: false,
             picker_window_open: false,
             last_normal_size: initial_size,
+            last_monitor_bounds: None,
+            last_picker_area: None,
             hotkey_capture_pending: false,
             reopen_main_after_close: false,
 
             tab: initial_tab,
             theme: s.theme.clone(),
             lang: s.lang.clone(),
-            frameless: s.frameless,
             close_to_tray: s.close_to_tray,
             session: std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
 
@@ -413,6 +431,7 @@ impl RumiApp {
 
             picker_state: picker::PickerState::default(),
             win_picker: picker::WindowPickerState::default(),
+            perm_wait: ScreenPermWaitState::default(),
             batch: batch::BatchState::default(),
             translate: translate_ui::TranslateState::from_settings(&s.translate),
             plugins: plugins_ui::PluginsState::new(),
@@ -427,7 +446,6 @@ impl RumiApp {
             .app_id(tray::APP_ID)
             .size(w, h)
             .min_size(MIN_WIN.0, MIN_WIN.1)
-            .decorations(!self.frameless)
             .appearance(appearance_from_theme(&self.theme))
             .themes(rumi_light_theme(), rumi_dark_theme())
             .icon(icon::window_bitmap())
@@ -463,9 +481,6 @@ impl RumiApp {
     }
 
     fn draw_app_shell(&mut self, ui: &mut Ui<'_>, div_border: Color) {
-        if self.frameless {
-            self.draw_titlebar(ui);
-        }
         ui.row().fill().children(|ui| {
             self.draw_sidebar(ui);
             ui.column()
@@ -519,6 +534,7 @@ impl RumiApp {
                 self.draw_footer(ui);
             });
         });
+        self.draw_screen_perm_dialog(ui);
     }
 
     fn set_preview_frame(&mut self, frame: Option<Frame>) {
@@ -529,16 +545,211 @@ impl RumiApp {
         self.bump_preview();
     }
 
-    fn start_capture(&mut self, kind: Kind) {
-        if self.busy || self.picker_capturing || self.picker_window_open {
-            return;
+    fn cancel_perm_wait(&mut self) {
+        if let Some(flag) = self.perm_wait.cancel.take() {
+            flag.store(true, Ordering::Relaxed);
         }
+        self.perm_wait.open = false;
+        self.perm_wait.need_open_dialog = false;
+        self.perm_wait.need_close_dialog = true;
+        self.perm_wait.pending = None;
+        self.perm_wait.note.clear();
+        self.hotkey_capture_pending = false;
+    }
+
+    fn start_perm_polling(&mut self) {
+        if let Some(old) = self.perm_wait.cancel.take() {
+            old.store(true, Ordering::Relaxed);
+        }
+        let Some(bus) = self.bus.clone() else {
+            return;
+        };
+        self.perm_wait.seq = self.perm_wait.seq.wrapping_add(1);
+        let seq = self.perm_wait.seq;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.perm_wait.cancel = Some(cancel.clone());
+        ocr_flow::spawn_wait_screen_permission(bus, seq, cancel);
+    }
+
+    fn ensure_screen_permission_or_wait(&mut self, pending: PendingCapture) -> bool {
+        if rumi_capture::screen_capture_permission() == rumi_capture::ScreenPermission::Granted {
+            return true;
+        }
+        if rumi_capture::request_screen_capture_permission()
+            == rumi_capture::ScreenPermission::Granted
+        {
+            return true;
+        }
+        self.perm_wait.open = true;
+        self.perm_wait.need_open_dialog = true;
+        self.perm_wait.need_close_dialog = false;
+        self.perm_wait.pending = Some(pending);
+        self.perm_wait.note.clear();
+        self.start_perm_polling();
+        self.status = i18n::tt(i18n::k::PERM_WAIT_STATUS).to_string();
+        self.request_open_main(None);
+        logger::info(
+            "perm",
+            "[perm] 未获屏幕录制权限，已发起授权请求并进入等待".into(),
+        );
+        false
+    }
+
+    fn dispatch_capture_now(&mut self, kind: Kind) {
         let Some(bus) = self.bus.clone() else {
             return;
         };
         self.busy = true;
         self.status = i18n::fill(i18n::tt(i18n::k::STA_CAPTURING), kind.label());
         ocr_flow::spawn_capture(bus, kind);
+    }
+
+    fn dispatch_window_list_now(&mut self) {
+        let Some(bus) = self.bus.clone() else {
+            return;
+        };
+        self.tab = TAB_MAIN;
+        self.win_picker.open = true;
+        self.win_picker.need_open_dialog = true;
+        self.win_picker.loading = true;
+        self.win_picker.windows.clear();
+        picker::spawn_list_windows(bus);
+    }
+
+    fn dispatch_pending_capture(&mut self, pending: PendingCapture) {
+        match pending {
+            PendingCapture::Kind(kind) => self.dispatch_capture_now(kind),
+            PendingCapture::WindowList => self.dispatch_window_list_now(),
+        }
+    }
+
+    fn start_window_list_capture(&mut self) {
+        if self.busy || self.picker_capturing || self.picker_window_open || self.perm_wait.open {
+            return;
+        }
+        if !self.ensure_screen_permission_or_wait(PendingCapture::WindowList) {
+            return;
+        }
+        self.dispatch_window_list_now();
+    }
+
+    fn start_capture(&mut self, kind: Kind) {
+        if self.busy || self.picker_capturing || self.picker_window_open || self.perm_wait.open {
+            return;
+        }
+        if !self.ensure_screen_permission_or_wait(PendingCapture::Kind(kind)) {
+            return;
+        }
+        self.dispatch_capture_now(kind);
+    }
+
+    fn draw_screen_perm_dialog(&mut self, ui: &mut Ui<'_>) {
+        if self.perm_wait.need_open_dialog {
+            self.perm_wait.need_open_dialog = false;
+            ui.open_dialog("screen-perm-wait");
+        }
+        if self.perm_wait.need_close_dialog {
+            self.perm_wait.need_close_dialog = false;
+            ui.close_dialog("screen-perm-wait");
+        }
+        if !self.perm_wait.open {
+            return;
+        }
+
+        let mut click_settings = false;
+        let mut click_recheck = false;
+        let mut click_relaunch = false;
+        let mut click_cancel = false;
+        let note = self.perm_wait.note.clone();
+
+        ui.dialog("screen-perm-wait")
+            .title(i18n::tt(i18n::k::PERM_TITLE))
+            .children(|ui| {
+                ui.column().w(480).gap(10).children(|ui| {
+                    ui.text(i18n::tt(i18n::k::PERM_DESC_1)).text_sm();
+                    ui.text(i18n::tt(i18n::k::PERM_DESC_2)).text_sm().muted();
+                    ui.text(i18n::tt(i18n::k::PERM_DESC_3)).text_sm().muted();
+                    if !note.is_empty() {
+                        ui.row()
+                            .w_fill()
+                            .p(8)
+                            .gap(8)
+                            .bg_muted()
+                            .rounded(6)
+                            .children(|ui| {
+                                ui.badge("!").warning();
+                                ui.text(&note).text_sm();
+                            });
+                    }
+                    ui.flow().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui
+                            .button(i18n::tt(i18n::k::PERM_BTN_SETTINGS))
+                            .primary()
+                            .clicked()
+                        {
+                            click_settings = true;
+                        }
+                        if ui
+                            .button(i18n::tt(i18n::k::PERM_BTN_RECHECK))
+                            .outline()
+                            .clicked()
+                        {
+                            click_recheck = true;
+                        }
+                        if ui
+                            .button(i18n::tt(i18n::k::PERM_BTN_RELAUNCH))
+                            .outline()
+                            .clicked()
+                        {
+                            click_relaunch = true;
+                        }
+                        if ui
+                            .button(i18n::tt(i18n::k::PERM_BTN_CANCEL))
+                            .ghost()
+                            .clicked()
+                        {
+                            click_cancel = true;
+                        }
+                    });
+                });
+            });
+
+        if ui.dialog_dismissed("screen-perm-wait") || click_cancel {
+            self.cancel_perm_wait();
+            ui.close_dialog("screen-perm-wait");
+            self.status = i18n::tt(i18n::k::PERM_CANCELLED).to_string();
+            return;
+        }
+        if click_settings {
+            if let Err(e) = rumi_capture::open_screen_capture_settings() {
+                self.perm_wait.note = format!("{}{e}", i18n::tt(i18n::k::ERR_MARK));
+            }
+        }
+        if click_recheck {
+            if rumi_capture::screen_capture_permission() == rumi_capture::ScreenPermission::Granted
+            {
+                let pending = self.perm_wait.pending.take();
+                self.cancel_perm_wait();
+                ui.close_dialog("screen-perm-wait");
+                if let Some(p) = pending {
+                    self.dispatch_pending_capture(p);
+                }
+            } else {
+                self.perm_wait.note = i18n::tt(i18n::k::PERM_STILL_DENIED).to_string();
+                self.start_perm_polling();
+            }
+        }
+        if click_relaunch {
+            self.cancel_perm_wait();
+            match ocr_flow::relaunch_current_app() {
+                Ok(()) => self.should_quit = true,
+                Err(e) => {
+                    self.perm_wait.open = true;
+                    self.perm_wait.need_close_dialog = false;
+                    self.perm_wait.note = format!("{}{e}", i18n::tt(i18n::k::ERR_MARK));
+                }
+            }
+        }
     }
 
     fn start_paste_ocr(&mut self) {
@@ -597,6 +808,21 @@ impl RumiApp {
                     };
                 }
             }
+            AppMsg::ScreenPermissionGranted { seq } => {
+                if self.perm_wait.open && self.perm_wait.seq == seq {
+                    let pending = self.perm_wait.pending.take();
+                    self.cancel_perm_wait();
+                    logger::info("perm", "[perm] 已检测到屏幕录制权限，继续本次截图".into());
+                    if let Some(p) = pending {
+                        self.dispatch_pending_capture(p);
+                    }
+                }
+            }
+            AppMsg::ScreenPermissionTimedOut { seq } => {
+                if self.perm_wait.open && self.perm_wait.seq == seq {
+                    self.perm_wait.note = i18n::tt(i18n::k::PERM_WAIT_TIMEOUT).to_string();
+                }
+            }
             AppMsg::BeginBuiltinPicker => {
                 if self.picker_capturing || self.picker_window_open {
                     return;
@@ -619,6 +845,7 @@ impl RumiApp {
                         let opts = picker::picker_window_options(
                             appearance_from_theme(&self.theme),
                             (rumi_light_theme(), rumi_dark_theme()),
+                            self.last_picker_area,
                         );
                         app.open_window(picker::picker_window(), opts);
                     }
@@ -851,71 +1078,6 @@ impl RumiApp {
         }
     }
 
-    fn draw_titlebar(&mut self, ui: &mut Ui<'_>) {
-        let close_tip = if self.close_to_tray {
-            i18n::tt(i18n::k::TB_HIDE)
-        } else {
-            i18n::tt(i18n::k::TB_CLOSE)
-        };
-        let maximized = ui.window_maximized();
-        let max_tip = if maximized {
-            i18n::tt(i18n::k::TB_RESTORE)
-        } else {
-            i18n::tt(i18n::k::TB_MAXIMIZE)
-        };
-        ui.row()
-            .w_fill()
-            .h(38)
-            .px(12)
-            .gap(6)
-            .items_center()
-            .bg_muted()
-            .drag_window()
-            .children(|ui| {
-                ui.badge("识").primary();
-                ui.text("Rumi OCR").font_semibold().text_sm();
-                ui.spacer();
-                if ui
-                    .button("最小化")
-                    .icon(IconName::Minus)
-                    .icon_only()
-                    .small()
-                    .outline()
-                    .tooltip(i18n::tt(i18n::k::TB_MINIMIZE))
-                    .clicked()
-                {
-                    ui.minimize_window();
-                }
-                if ui
-                    .button(max_tip)
-                    .icon(if maximized {
-                        IconName::WindowRestore
-                    } else {
-                        IconName::WindowMaximize
-                    })
-                    .icon_only()
-                    .small()
-                    .outline()
-                    .tooltip(max_tip)
-                    .clicked()
-                {
-                    ui.set_window_maximized(!maximized);
-                }
-                if ui
-                    .button(close_tip)
-                    .icon(IconName::Close)
-                    .icon_only()
-                    .small()
-                    .outline()
-                    .tooltip(close_tip)
-                    .clicked()
-                {
-                    ui.request_close();
-                }
-            });
-        ui.separator();
-    }
-
     fn draw_sidebar(&mut self, ui: &mut Ui<'_>) {
         let lang = self.lang.clone();
         let t = |k: &'static str| i18n::ts(&lang, k);
@@ -927,12 +1089,10 @@ impl RumiApp {
             .gap(4)
             .bg_muted()
             .children(|ui| {
-                if !self.frameless {
-                    ui.row().w_fill().px(6).py(8).gap(8).children(|ui| {
-                        ui.badge("识").primary();
-                        ui.heading("Rumi OCR");
-                    });
-                }
+                ui.row().w_fill().px(6).py(8).gap(8).children(|ui| {
+                    ui.badge("识").primary();
+                    ui.heading("Rumi OCR");
+                });
                 ui.sidebar_item(&mut self.tab, TAB_MAIN, t(i18n::k::NAV_RECOGNIZE))
                     .icon(IconName::Camera);
                 ui.sidebar_item(&mut self.tab, TAB_BATCH, t(i18n::k::NAV_BATCH))
@@ -1088,13 +1248,7 @@ impl RumiApp {
                     };
                     if ui.button(lbl_win).disabled(busy_flag).clicked() {
                         if use_list {
-                            self.win_picker.open = true;
-                            self.win_picker.loading = true;
-                            self.win_picker.windows.clear();
-                            ui.open_dialog("win-picker");
-                            if let Some(bus) = self.bus.clone() {
-                                picker::spawn_list_windows(bus);
-                            }
+                            self.start_window_list_capture();
                         } else {
                             self.start_capture(Kind::ActiveWindow);
                         }
@@ -1863,14 +2017,6 @@ impl RumiApp {
                     ui.text(t(i18n::k::SET_CLOSE_HINT)).text_sm().muted();
                 });
 
-                if ui
-                    .checkbox(&mut self.form.frameless, t(i18n::k::SET_FRAMELESS))
-                    .tooltip(t(i18n::k::SET_FRAMELESS_HINT))
-                    .changed()
-                {
-                    self.frameless = self.form.frameless;
-                    ui.set_decorations(!self.frameless);
-                }
                 ui.checkbox(&mut self.form.notify, t(i18n::k::SET_NOTIFY))
                     .tooltip(t(i18n::k::SET_NOTIFY_HINT));
                 ui.checkbox(&mut self.form.sound, t(i18n::k::SET_SOUND))
@@ -1981,7 +2127,6 @@ impl RumiApp {
         let port_v = self.form.port.clone();
         let lang_v = self.form.lang.clone();
         let theme_v = self.form.theme.clone();
-        let frameless_v = self.form.frameless;
         let picker_v = self.form.picker_mode.clone();
         let notify_v = self.form.notify;
         let sound_v = self.form.sound;
@@ -2012,7 +2157,6 @@ impl RumiApp {
                 ignore_rules.clone(),
                 notify_v,
                 sound_v,
-                frameless_v,
                 &picker_v,
             );
             st.translate.engine = self.form.tr_engine.clone();
@@ -2041,8 +2185,6 @@ impl RumiApp {
             Ok(()) => {
                 self.theme = theme_v.clone();
                 ui.set_appearance(appearance_from_theme(&theme_v));
-                self.frameless = frameless_v;
-                ui.set_decorations(!frameless_v);
 
                 let new_hk = hotkey_v.trim().to_string();
                 if new_hk != self.hotkey_hint {
@@ -2148,41 +2290,29 @@ impl App for RumiApp {
             return;
         }
 
-        // 主窗口几何记忆（普通态逻辑尺寸）
-        if !ui.window_maximized() {
-            let sz = ui.window_size();
-            if sz.0 >= 300.0 && sz.1 >= 200.0 {
-                self.last_normal_size = sz;
+        // 主窗口几何记忆（普通态逻辑尺寸；同步记录所在屏幕区域供 macOS 冻结帧浮层使用）
+        if let Some(m) = ui.window_monitor() {
+            self.last_monitor_bounds = Some(m.bounds);
+            if m.work_area.w >= 320.0 && m.work_area.h >= 240.0 {
+                self.last_picker_area = Some(m.work_area);
             }
         }
-        ui.set_decorations(!self.frameless);
-
-        let maximized = ui.window_maximized();
-        let outer_border = ui.theme().border_strong;
+        let sz = ui.window_size();
+        if should_remember_normal_size(sz, ui.window_maximized(), self.last_monitor_bounds) {
+            self.last_normal_size = sz;
+        }
         let canvas_bg = ui.theme().background;
         let div_border = ui.theme().border;
         self.esc_consumed = false;
-        let win_picker_was_open = self.win_picker.open;
-        if self.frameless && !maximized {
-            ui.column()
-                .fill()
-                .p(2)
-                .bg(outer_border)
-                .children(|ui| {
-                    ui.column().fill().bg(canvas_bg).children(|ui| {
-                        self.draw_app_shell(ui, div_border);
-                    });
-                });
-        } else {
-            ui.column().fill().bg(canvas_bg).children(|ui| {
-                self.draw_app_shell(ui, div_border);
-            });
-        }
+        let modal_was_open = self.win_picker.open || self.perm_wait.open;
+        ui.column().fill().bg(canvas_bg).children(|ui| {
+            self.draw_app_shell(ui, div_border);
+        });
 
         if resolve_main_escape(
             ui.key_pressed(Key::Escape),
             self.esc_consumed,
-            win_picker_was_open,
+            modal_was_open,
             self.tray.is_some(),
             self.picker_window_open,
         ) {
@@ -2466,6 +2596,7 @@ impl App for RumiApp {
 
         // 退出与 Wayland 安全后台常驻判定
         if self.should_quit {
+            self.cancel_perm_wait();
             plugins_ui::drop_worker();
             app.quit();
         } else if app.windows().is_empty()
@@ -2479,6 +2610,23 @@ impl App for RumiApp {
             app.quit();
         }
     }
+}
+
+/// 判断当前窗口尺寸是否应记录为普通态逻辑尺寸（过滤最大化及 macOS 原生全屏尺寸）。
+fn should_remember_normal_size(
+    sz: (f32, f32),
+    maximized: bool,
+    monitor_bounds: Option<Rect>,
+) -> bool {
+    if maximized || sz.0 < 300.0 || sz.1 < 200.0 {
+        return false;
+    }
+    if let Some(b) = monitor_bounds {
+        if b.w >= 300.0 && b.h >= 200.0 && sz.0 >= b.w - 2.0 && sz.1 >= b.h - 2.0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// 判断主窗口未消费的 Esc 是否应触发隐藏到托盘。
@@ -2549,7 +2697,6 @@ mod tests {
             vec!["^水印$".into()],
             true,
             false,
-            true,
             "builtin",
         );
         assert_eq!(theme, "dark");
@@ -2559,8 +2706,18 @@ mod tests {
         assert_eq!(st.http_port, 4396);
         assert_eq!(st.lang, "en_US");
         assert_eq!(st.ignore_rules, vec!["^水印$".to_string()]);
-        assert!(st.notify && !st.sound && st.frameless);
+        assert!(st.notify && !st.sound && !st.frameless);
         assert_eq!(st.picker_mode, "builtin");
+    }
+
+    #[test]
+    fn remember_normal_size_filters_maximized_and_fullscreen() {
+        let monitor = Some(Rect::new(0.0, 0.0, 1728.0, 1117.0));
+        assert!(should_remember_normal_size((1000.0, 760.0), false, monitor));
+        assert!(!should_remember_normal_size((1000.0, 760.0), true, monitor));
+        assert!(!should_remember_normal_size((280.0, 180.0), false, monitor));
+        assert!(!should_remember_normal_size((1728.0, 1117.0), false, monitor));
+        assert!(should_remember_normal_size((1000.0, 760.0), false, None));
     }
 
     #[test]

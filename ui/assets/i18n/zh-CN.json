@@ -106,7 +106,7 @@
  "set.close_quit": "直接退出程序",
  "set.close_tray": "最小化到托盘",
  "set.effect": "生效说明",
- "set.effect_tip": "提示：热键、HTTP 端口与无边框窗口在下次启动 rumi-ui 时生效；主题/语言立即生效。",
+ "set.effect_tip": "提示：热键与 HTTP 端口在下次启动 rumi-ui 时生效；主题/语言立即生效。",
  "set.engine": "当前引擎",
  "set.err_hotkey": "❌ 热键格式无效：{n}（示例 alt+q / ctrl+shift+a）",
  "set.err_port_num": "❌ HTTP 端口需为 1-65535 的数字",
@@ -253,5 +253,17 @@
  "settings.translate.layout_page": "页面交替（一页原文接一页译文）",
  "settings.translate.layout_only": "仅译文",
  "settings.translate.glossary": "术语表",
- "settings.translate.glossary_ph": "一行一条：原文 = 译文（# 开头为注释）"
+ "settings.translate.glossary_ph": "一行一条：原文 = 译文（# 开头为注释）",
+ "perm.title": "需要屏幕录制权限",
+ "perm.wait_status": "⏳ 等待系统授予「屏幕录制」权限…",
+ "perm.desc_1": "正在等待 macOS 授予「屏幕录制」权限，授权完成后将自动继续本次截图。",
+ "perm.desc_2": "请在系统弹窗中点击「允许」，或前往「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」勾选 Rumi OCR。",
+ "perm.desc_3": "提示：部分 macOS 版本勾选权限后需退出并重新打开应用才会生效。",
+ "perm.btn_settings": "打开系统设置",
+ "perm.btn_recheck": "立即检测",
+ "perm.btn_relaunch": "重启应用",
+ "perm.btn_cancel": "取消",
+ "perm.still_denied": "仍未检测到「屏幕录制」权限。若已在系统设置中勾选 Rumi OCR，请点击「重启应用」使其生效。",
+ "perm.wait_timeout": "等待授权超时。授权后可点击「立即检测」继续，或点击「重启应用」使权限生效。",
+ "perm.cancelled": "已取消等待屏幕录制授权"
 }

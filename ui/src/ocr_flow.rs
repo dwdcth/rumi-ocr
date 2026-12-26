@@ -9,8 +9,8 @@
 //!   `crop_frame_region`、`prune_history_dir`、`sound::chime_samples` 等）与单测。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rumi_capture::{Capturer, Frame};
 use rumi_core::RumiBackend;
@@ -152,7 +152,7 @@ impl EngineState {
 }
 
 /// 捕获方式
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Full,
     Region,
@@ -456,6 +456,115 @@ pub fn spawn_probe_capturer(bus: UiBus) {
         .map_err(|e| e.to_string());
         bus.send(AppMsg::CapturerProbed(res));
     });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitPermOutcome {
+    Granted,
+    Cancelled,
+    TimedOut,
+}
+
+/// 轮询等待系统授予屏幕录制权限（纯逻辑，便于单测）。
+pub fn wait_for_permission_with<F, S>(
+    cancel: &AtomicBool,
+    max_polls: usize,
+    mut check: F,
+    mut sleep_fn: S,
+) -> WaitPermOutcome
+where
+    F: FnMut() -> rumi_capture::ScreenPermission,
+    S: FnMut(),
+{
+    for _ in 0..max_polls {
+        if cancel.load(Ordering::Relaxed) {
+            return WaitPermOutcome::Cancelled;
+        }
+        if check() == rumi_capture::ScreenPermission::Granted {
+            return WaitPermOutcome::Granted;
+        }
+        sleep_fn();
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return WaitPermOutcome::Cancelled;
+    }
+    if check() == rumi_capture::ScreenPermission::Granted {
+        WaitPermOutcome::Granted
+    } else {
+        WaitPermOutcome::TimedOut
+    }
+}
+
+/// 后台轮询屏幕录制权限（400ms × 300 = 120s），授权成功后自动通知主循环续跑。
+pub fn spawn_wait_screen_permission(bus: UiBus, seq: u64, cancel: Arc<AtomicBool>) {
+    bus.spawn(move |bus| {
+        let outcome = wait_for_permission_with(
+            &cancel,
+            300,
+            rumi_capture::screen_capture_permission,
+            || std::thread::sleep(std::time::Duration::from_millis(400)),
+        );
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        match outcome {
+            WaitPermOutcome::Granted => bus.send(AppMsg::ScreenPermissionGranted { seq }),
+            WaitPermOutcome::TimedOut => bus.send(AppMsg::ScreenPermissionTimedOut { seq }),
+            WaitPermOutcome::Cancelled => {}
+        }
+    });
+}
+
+/// 从可执行文件路径推导 macOS `.app` bundle 路径（非 `.app` 结构返回 `None`）。
+#[cfg(any(target_os = "macos", test))]
+pub fn app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    let macos = exe.parent()?;
+    if macos.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents = macos.parent()?;
+    if contents.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    let ext = bundle.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("app") {
+        Some(bundle.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// 触发当前应用退出后延迟重启（用于 macOS 勾选屏幕录制权限后使 TCC 生效）。
+pub fn relaunch_current_app() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("获取当前可执行文件失败: {e}"))?;
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = app_bundle_from_exe(&exe) {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 0.6; open \"$1\"")
+                .arg("_")
+                .arg(&bundle)
+                .spawn()
+                .map_err(|e| format!("重启应用失败: {e}"))?;
+        } else {
+            std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("sleep 0.6; \"$1\" &")
+                .arg("_")
+                .arg(&exe)
+                .spawn()
+                .map_err(|e| format!("重启应用失败: {e}"))?;
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::Command::new(&exe)
+            .spawn()
+            .map_err(|e| format!("重启应用失败: {e}"))?;
+    }
+    Ok(())
 }
 
 pub fn spawn_warmup_native(bus: UiBus) {
@@ -1098,5 +1207,80 @@ mod tests {
         picker_frame_store(solid_frame(2, 2, [0, 0, 0, 255]));
         picker_frame_clear();
         assert!(picker_frame_take().is_none());
+    }
+
+    #[test]
+    fn wait_for_permission_handles_grant_cancel_and_timeout() {
+        use rumi_capture::ScreenPermission;
+
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            wait_for_permission_with(&cancel, 5, || ScreenPermission::Granted, || {}),
+            WaitPermOutcome::Granted
+        );
+
+        let mut polls = 0usize;
+        assert_eq!(
+            wait_for_permission_with(
+                &cancel,
+                5,
+                || {
+                    polls += 1;
+                    if polls >= 3 {
+                        ScreenPermission::Granted
+                    } else {
+                        ScreenPermission::Denied
+                    }
+                },
+                || {},
+            ),
+            WaitPermOutcome::Granted
+        );
+        assert_eq!(polls, 3);
+
+        let cancel_mid = AtomicBool::new(false);
+        let mut sleeps = 0usize;
+        assert_eq!(
+            wait_for_permission_with(
+                &cancel_mid,
+                5,
+                || ScreenPermission::Denied,
+                || {
+                    sleeps += 1;
+                    if sleeps == 2 {
+                        cancel_mid.store(true, Ordering::Relaxed);
+                    }
+                },
+            ),
+            WaitPermOutcome::Cancelled
+        );
+        assert_eq!(sleeps, 2);
+
+        let mut total_checks = 0usize;
+        assert_eq!(
+            wait_for_permission_with(
+                &cancel,
+                3,
+                || {
+                    total_checks += 1;
+                    ScreenPermission::Denied
+                },
+                || {},
+            ),
+            WaitPermOutcome::TimedOut
+        );
+        assert_eq!(total_checks, 4);
+    }
+
+    #[test]
+    fn app_bundle_from_exe_detects_macos_app_layout() {
+        assert_eq!(
+            app_bundle_from_exe(Path::new("/Applications/Rumi OCR.app/Contents/MacOS/rumi-ui")),
+            Some(PathBuf::from("/Applications/Rumi OCR.app"))
+        );
+        assert_eq!(
+            app_bundle_from_exe(Path::new("/usr/local/bin/rumi-ui")),
+            None
+        );
     }
 }

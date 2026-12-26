@@ -21,15 +21,37 @@ pub fn picker_window() -> Window {
     Window::named("picker")
 }
 
-/// 冻结帧全屏选择窗口选项
-pub fn picker_window_options(appearance: Appearance, themes: (Theme, Theme)) -> Options {
-    Options::new("Rumi OCR Picker")
+/// 冻结帧选择窗口选项（macOS 避免原生 `fullscreen(true)` 触发 Mission Control 全屏 Space）。
+pub fn picker_window_options(
+    appearance: Appearance,
+    themes: (Theme, Theme),
+    macos_area: Option<Rect>,
+) -> Options {
+    picker_window_options_for(appearance, themes, cfg!(target_os = "macos"), macos_area)
+}
+
+fn picker_window_options_for(
+    appearance: Appearance,
+    themes: (Theme, Theme),
+    is_macos: bool,
+    macos_area: Option<Rect>,
+) -> Options {
+    let base = Options::new("Rumi OCR Picker")
         .app_id(crate::tray::APP_ID)
-        .fullscreen(true)
         .decorations(false)
         .appearance(appearance)
         .themes(themes.0, themes.1)
-        .icon(crate::icon::window_bitmap())
+        .icon(crate::icon::window_bitmap());
+    if is_macos {
+        let overlay = base.always_on_top(true).resizable(false);
+        if let Some(r) = macos_area.filter(|r| r.w >= 320.0 && r.h >= 240.0) {
+            overlay.position(r.x, r.y).size(r.w, r.h)
+        } else {
+            overlay.size(1280.0, 800.0).centered()
+        }
+    } else {
+        base.fullscreen(true)
+    }
 }
 
 /// 将自然尺寸 `(nat_w, nat_h)` 等比缩放居中放入 `container`（防截图拉伸失真）。
@@ -285,6 +307,7 @@ pub fn paint_picker(state: &mut PickerState, frame: &mut PaintFrame<'_>, rect: R
 #[derive(Default)]
 pub struct WindowPickerState {
     pub open: bool,
+    pub need_open_dialog: bool,
     pub loading: bool,
     pub windows: Vec<WindowInfo>,
 }
@@ -330,6 +353,10 @@ pub fn draw_window_picker_dialog(
 ) {
     if !state.open {
         return;
+    }
+    if state.need_open_dialog {
+        state.need_open_dialog = false;
+        ui.open_dialog("win-picker");
     }
     let mut picked: Option<WindowInfo> = None;
     let mut close_now = false;
@@ -385,5 +412,48 @@ pub fn draw_window_picker_dialog(
             *status = i18n::fill(i18n::tt(i18n::k::STA_CAPTURING), &label);
             spawn_capture_window(bus.clone(), w);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_picker_avoids_native_fullscreen_space() {
+        let themes = (Theme::light(), Theme::dark());
+        let opts = picker_window_options_for(
+            Appearance::Dark,
+            themes.clone(),
+            true,
+            Some(Rect::new(0.0, 25.0, 1512.0, 910.0)),
+        );
+        assert!(!opts.fullscreen);
+        assert!(opts.always_on_top);
+        assert!(!opts.decorations);
+        assert!(!opts.resizable);
+        assert_eq!(opts.position, Some((0.0, 25.0)));
+        assert_eq!(opts.size, (1512.0, 910.0));
+
+        for fallback in [None, Some(Rect::new(0.0, 0.0, 10.0, 10.0))] {
+            let opts = picker_window_options_for(Appearance::Light, themes.clone(), true, fallback);
+            assert!(!opts.fullscreen);
+            assert!(opts.centered);
+            assert_eq!(opts.position, None);
+            assert_eq!(opts.size, (1280.0, 800.0));
+        }
+    }
+
+    #[test]
+    fn non_macos_picker_uses_fullscreen() {
+        let opts = picker_window_options_for(
+            Appearance::Dark,
+            (Theme::light(), Theme::dark()),
+            false,
+            Some(Rect::new(0.0, 0.0, 1920.0, 1080.0)),
+        );
+        assert!(opts.fullscreen);
+        assert!(!opts.decorations);
+        assert!(!opts.always_on_top);
     }
 }

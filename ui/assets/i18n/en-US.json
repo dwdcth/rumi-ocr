@@ -106,7 +106,7 @@
  "set.close_quit": "Quit the app",
  "set.close_tray": "Minimize to tray",
  "set.effect": "When does it apply?",
- "set.effect_tip": "Tip: hotkey, HTTP port and frameless window apply the next time rumi-ui starts; theme/language apply immediately.",
+ "set.effect_tip": "Tip: hotkey and HTTP port apply the next time rumi-ui starts; theme/language apply immediately.",
  "set.engine": "Current engine",
  "set.err_hotkey": "❌ Invalid hotkey: {n} (examples: alt+q / ctrl+shift+a)",
  "set.err_port_num": "❌ HTTP port must be a number in 1-65535",
@@ -253,5 +253,17 @@
  "settings.translate.layout_page": "Page alternating (page by page)",
  "settings.translate.layout_only": "Translation only",
  "settings.translate.glossary": "Glossary",
- "settings.translate.glossary_ph": "One per line: source = translation (# for comments)"
+ "settings.translate.glossary_ph": "One per line: source = translation (# for comments)",
+ "perm.title": "Screen Recording Permission Required",
+ "perm.wait_status": "⏳ Waiting for Screen Recording permission…",
+ "perm.desc_1": "Waiting for macOS Screen Recording permission. Capture will resume automatically once granted.",
+ "perm.desc_2": "Click Allow in the system prompt, or enable Rumi OCR under System Settings → Privacy & Security → Screen & System Audio Recording.",
+ "perm.desc_3": "Note: Some macOS versions require quitting and reopening the app after enabling permission in System Settings.",
+ "perm.btn_settings": "Open System Settings",
+ "perm.btn_recheck": "Check Again",
+ "perm.btn_relaunch": "Relaunch App",
+ "perm.btn_cancel": "Cancel",
+ "perm.still_denied": "Screen Recording permission is still not active. If you already enabled Rumi OCR in System Settings, click Relaunch App.",
+ "perm.wait_timeout": "Timed out waiting for permission. Click Check Again once granted, or Relaunch App to apply System Settings changes.",
+ "perm.cancelled": "Cancelled waiting for Screen Recording permission"
 }

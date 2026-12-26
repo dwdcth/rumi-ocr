@@ -55,6 +55,8 @@ pub enum AppMsg {
     },
 
     // ── 捕获与 OCR ──
+    ScreenPermissionGranted { seq: u64 },
+    ScreenPermissionTimedOut { seq: u64 },
     BeginBuiltinPicker,
     BuiltinPickerReady(Result<Frame, String>),
     FrameCaptured {

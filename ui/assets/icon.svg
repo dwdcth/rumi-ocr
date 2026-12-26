@@ -1,30 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <!-- Background rounded square -->
-  <rect width="256" height="256" rx="52" fill="#1a1a2e"/>
-
-  <!-- Document body -->
-  <rect x="56" y="44" width="120" height="148" rx="10" fill="#16213e"/>
-  <rect x="56" y="44" width="120" height="148" rx="10" fill="none" stroke="#4a9eff" stroke-width="3"/>
-
-  <!-- Document lines (text representation) -->
-  <rect x="72" y="74" width="88" height="7" rx="3.5" fill="#4a9eff" opacity="0.7"/>
-  <rect x="72" y="92" width="72" height="7" rx="3.5" fill="#4a9eff" opacity="0.5"/>
-  <rect x="72" y="110" width="80" height="7" rx="3.5" fill="#4a9eff" opacity="0.5"/>
-  <rect x="72" y="128" width="60" height="7" rx="3.5" fill="#4a9eff" opacity="0.5"/>
-
-  <!-- Selection box on document (OCR scan area) -->
-  <rect x="68" y="68" width="100" height="80" rx="4" fill="none" stroke="#00d4ff" stroke-width="2" stroke-dasharray="6,3"/>
-
-  <!-- Corner handles -->
-  <rect x="65" y="65" width="10" height="10" rx="2" fill="#00d4ff"/>
-  <rect x="161" y="65" width="10" height="10" rx="2" fill="#00d4ff"/>
-  <rect x="65" y="141" width="10" height="10" rx="2" fill="#00d4ff"/>
-  <rect x="161" y="141" width="10" height="10" rx="2" fill="#00d4ff"/>
-
-  <!-- Magnifying glass -->
-  <circle cx="174" cy="174" r="36" fill="#1a1a2e"/>
-  <circle cx="174" cy="174" r="30" fill="none" stroke="#ff6b6b" stroke-width="8"/>
-  <circle cx="174" cy="174" r="18" fill="none" stroke="#ff6b6b" stroke-width="4" opacity="0.4"/>
-  <!-- Magnifying glass handle -->
-  <line x1="196" y1="196" x2="216" y2="216" stroke="#ff6b6b" stroke-width="10" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="43%" y2="100%">
+      <stop offset="0%" stop-color="#56ccff"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0%" y1="0%" x2="0%" y2="30%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="gshadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="1.8" stdDeviation="1.4" flood-color="#122a56" flood-opacity="0.20"/>
+    </filter>
+  </defs>
+  <rect x="0" y="0" width="100" height="100" rx="22" fill="url(#bg)"/>
+  <rect x="0" y="0" width="100" height="100" rx="22" fill="url(#sheen)"/>
+  <path d="M53.2172972972973 29.312432432432423H69.40756756756757V46.54054054054053H53.2172972972973ZM44.983783783783785 21.42486486486486V54.4281081081081H78.05621621621621V21.42486486486486ZM64.91027027027027 62.38486486486486C68.57729729729729 68.5427027027027 72.31351351351351 76.56864864864865 73.62810810810811 81.61945945945945L82.0 78.43675675675675C80.54702702702703 73.31675675675675 76.39567567567568 65.56756756756756 72.65945945945947 59.68648648648648ZM49.273513513513514 60.03243243243242C47.336216216216215 66.5362162162162 43.73837837837838 73.10918918918918 39.24108108108108 77.12216216216216C41.31675675675676 78.22918918918919 44.983783783783785 80.51243243243242 46.64432432432432 81.8962162162162C51.141621621621624 77.12216216216216 55.362162162162164 69.58054054054054 57.85297297297297 61.90054054054053ZM20.836756756756756 23.154594594594585C24.642162162162162 26.544864864864856 29.554594594594594 31.249729729729722 31.83783783783784 34.294054054054044L37.51135135135135 28.62054054054053C35.089729729729726 25.6454054054054 29.96972972972973 21.217297297297286 26.233513513513515 18.103783783783776ZM18.0 38.37621621621621V46.33297297297297H26.164324324324326V66.25945945945945C26.164324324324326 70.54918918918918 23.535135135135135 73.87027027027027 21.805405405405406 75.46162162162162C23.18918918918919 76.49945945945944 25.887567567567565 79.19783783783782 26.856216216216218 80.78918918918919C28.10162162162162 79.05945945945945 30.523243243243243 77.05297297297297 43.530810810810806 65.91351351351351C42.56216216216217 64.32216216216216 41.04 60.93189189189188 40.34810810810811 58.648648648648646L34.190270270270275 63.76864864864864V38.37621621621621Z" fill="#ffffff" filter="url(#gshadow)"/>
 </svg>

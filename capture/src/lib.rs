@@ -9,6 +9,83 @@ mod decode;
 
 use std::sync::Mutex;
 
+/// 屏幕录制权限状态（macOS TCC；Linux / Windows 恒为 `Granted`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenPermission {
+    Granted,
+    Denied,
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+/// 无弹窗预检屏幕录制权限（macOS 调 `CGPreflightScreenCaptureAccess`，其余平台恒 `Granted`）。
+pub fn screen_capture_permission() -> ScreenPermission {
+    #[cfg(target_os = "macos")]
+    {
+        if unsafe { CGPreflightScreenCaptureAccess() } {
+            ScreenPermission::Granted
+        } else {
+            ScreenPermission::Denied
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ScreenPermission::Granted
+    }
+}
+
+/// 请求屏幕录制权限（macOS 若未授权则调 `CGRequestScreenCaptureAccess` 触发系统弹窗/写入设置列表，并返回当前状态）。
+pub fn request_screen_capture_permission() -> ScreenPermission {
+    #[cfg(target_os = "macos")]
+    {
+        if unsafe { CGPreflightScreenCaptureAccess() } {
+            return ScreenPermission::Granted;
+        }
+        if unsafe { CGRequestScreenCaptureAccess() } {
+            ScreenPermission::Granted
+        } else {
+            ScreenPermission::Denied
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        ScreenPermission::Granted
+    }
+}
+
+/// 打开系统「屏幕录制」隐私设置页（macOS 经 `open` 跳转至 `Privacy_ScreenCapture`；其余平台空操作）。
+pub fn open_screen_capture_settings() -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_macos_screen_permission() -> Result<()> {
+    if screen_capture_permission() == ScreenPermission::Granted {
+        return Ok(());
+    }
+    if request_screen_capture_permission() == ScreenPermission::Granted {
+        return Ok(());
+    }
+    Err(Error::Denied(
+        "macOS 尚未授予「屏幕录制」权限，请在系统弹窗中点击允许，或前往「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」勾选 Rumi OCR 后重试（部分 macOS 版本需重启应用生效）".into(),
+    ))
+}
+
 /// 进程级共享实例缓存（`Capturer::shared` 用）。
 /// 锁内只有指针读写、绝无 await——std 锁不能跨 `.await` 持有；
 /// D-Bus 建连/捕获等慢操作全部在锁外进行。
@@ -333,6 +410,8 @@ impl Capturer {
             // xcap 无光标位置 API（0.9 未提供），按任务书取第一块显示器；
             // 主显示器判定（is_primary）留作真机多屏阶段的打磨项。
             Capturer::Xcap => {
+                #[cfg(target_os = "macos")]
+                ensure_macos_screen_permission()?;
                 let monitor = xcap::Monitor::all()
                     .map_err(xcap_err)?
                     .into_iter()
@@ -404,6 +483,8 @@ impl Capturer {
             // caps.active_window=false：常规 UI 走"选择窗口"列表面，此实现供
             // CLI `window` 子命令与后续真机打磨直接复用。
             Capturer::Xcap => {
+                #[cfg(target_os = "macos")]
+                ensure_macos_screen_permission()?;
                 let win = xcap::Window::all()
                     .map_err(xcap_err)?
                     .into_iter()
@@ -440,6 +521,8 @@ impl Capturer {
     pub async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
         match self {
             Capturer::Xcap => {
+                #[cfg(target_os = "macos")]
+                ensure_macos_screen_permission()?;
                 let windows = xcap::Window::all().map_err(xcap_err)?;
                 let mut out = Vec::new();
                 for w in &windows {
@@ -465,6 +548,8 @@ impl Capturer {
     pub async fn window_by_id(&self, id: u32) -> Result<Frame> {
         match self {
             Capturer::Xcap => {
+                #[cfg(target_os = "macos")]
+                ensure_macos_screen_permission()?;
                 let win = xcap::Window::all()
                     .map_err(xcap_err)?
                     .into_iter()
@@ -811,5 +896,13 @@ mod tests {
             assert!(matches!(e, Error::NoBackend(_)), "{msg}");
             assert!(msg.contains("安全模型"), "应说明是安全模型限制：{msg}");
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn screen_permission_defaults_granted_on_non_macos() {
+        assert_eq!(screen_capture_permission(), ScreenPermission::Granted);
+        assert_eq!(request_screen_capture_permission(), ScreenPermission::Granted);
+        assert!(open_screen_capture_settings().is_ok());
     }
 }

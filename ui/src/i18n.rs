@@ -139,8 +139,10 @@ pub mod k {
     pub const SET_THEME: &str = "set.theme";
     pub const SET_THEME_DARK: &str = "set.theme_dark";
     pub const SET_THEME_LIGHT: &str = "set.theme_light";
-    /// Wave3：无边框窗口（自定义标题栏）开关
+    /// Wave3：无边框窗口（自定义标题栏）开关（已统一为系统原生标题栏，仅测试保留键校验）
+    #[cfg(test)]
     pub const SET_FRAMELESS: &str = "set.frameless";
+    #[cfg(test)]
     pub const SET_FRAMELESS_HINT: &str = "set.frameless_hint";
     /// M 波：选区方式三选（跟随后端 / 原生 / 内置）
     pub const SET_PICKER: &str = "set.picker";
@@ -165,12 +167,17 @@ pub mod k {
     pub const SET_LOG_EXPORT_FAIL: &str = "set.log_export_fail";
     /// 日志卡空态文案（无日志时显示在查看框里）
     pub const SET_LOG_EMPTY: &str = "set.log_empty";
-    /// Wave3：自定义标题栏按钮 tooltip
+    /// Wave3：自定义标题栏按钮 tooltip（已统一为系统原生标题栏，仅测试保留键校验）
+    #[cfg(test)]
     pub const TB_MINIMIZE: &str = "tb.minimize";
+    #[cfg(test)]
     pub const TB_HIDE: &str = "tb.hide";
     /// 标题栏按钮 tooltip（体验批次：最大化/还原/关闭）
+    #[cfg(test)]
     pub const TB_MAXIMIZE: &str = "tb.maximize";
+    #[cfg(test)]
     pub const TB_RESTORE: &str = "tb.restore";
+    #[cfg(test)]
     pub const TB_CLOSE: &str = "tb.close";
     pub const SET_ENGINE: &str = "set.engine";
     pub const SET_MANAGE_ENGINE: &str = "set.manage_engine";
@@ -292,6 +299,20 @@ pub mod k {
     pub const WINPICK_EMPTY: &str = "winpick.empty";
     /// 窗口枚举失败
     pub const WINPICK_LOAD_FAIL: &str = "winpick.load_fail";
+
+    // ── macOS 屏幕录制权限等待对话框 ──
+    pub const PERM_TITLE: &str = "perm.title";
+    pub const PERM_WAIT_STATUS: &str = "perm.wait_status";
+    pub const PERM_DESC_1: &str = "perm.desc_1";
+    pub const PERM_DESC_2: &str = "perm.desc_2";
+    pub const PERM_DESC_3: &str = "perm.desc_3";
+    pub const PERM_BTN_SETTINGS: &str = "perm.btn_settings";
+    pub const PERM_BTN_RECHECK: &str = "perm.btn_recheck";
+    pub const PERM_BTN_RELAUNCH: &str = "perm.btn_relaunch";
+    pub const PERM_BTN_CANCEL: &str = "perm.btn_cancel";
+    pub const PERM_STILL_DENIED: &str = "perm.still_denied";
+    pub const PERM_WAIT_TIMEOUT: &str = "perm.wait_timeout";
+    pub const PERM_CANCELLED: &str = "perm.cancelled";
 
     // ── 批量页动态状态 ──
     pub const BATCH_STATUS_SELECTED: &str = "batch.status_selected";
@@ -486,6 +507,10 @@ mod tests {
             k::WINPICK_TITLE, k::WINPICK_EMPTY, k::WINPICK_LOAD_FAIL,
             k::SET_PICKER, k::SET_PICKER_HINT, k::SET_PICKER_AUTO,
             k::SET_PICKER_NATIVE, k::SET_PICKER_BUILTIN,
+            // 屏幕录制权限等待对话框
+            k::PERM_TITLE, k::PERM_WAIT_STATUS, k::PERM_DESC_1, k::PERM_DESC_2, k::PERM_DESC_3,
+            k::PERM_BTN_SETTINGS, k::PERM_BTN_RECHECK, k::PERM_BTN_RELAUNCH, k::PERM_BTN_CANCEL,
+            k::PERM_STILL_DENIED, k::PERM_WAIT_TIMEOUT, k::PERM_CANCELLED,
         ] {
             assert_ne!(zh(key), key, "zh 表缺词：{key}");
             assert!(en(key).is_some(), "en 表缺词：{key}");

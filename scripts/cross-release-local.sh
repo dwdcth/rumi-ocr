@@ -56,6 +56,14 @@ clean_stage() {
   python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$dir"
 }
 
+copy_linux_desktop_assets() {
+  local stage="$1"
+  mkdir -p "$stage/ui/assets"
+  cp rumi-ocr.desktop install-desktop.sh "$stage/"
+  chmod +x "$stage/install-desktop.sh"
+  cp ui/assets/icon.png ui/assets/icon.svg ui/assets/icon-*.png "$stage/ui/assets/"
+}
+
 write_unix_wrappers() {
   local stage="$1"
   local is_linux="$2"
@@ -93,6 +101,7 @@ build_linux_x64() {
   done
   cp README.md "$stage/" 2>/dev/null || true
   cp -P "$CACHE/ort/linux-x64/libonnxruntime.so" "$CACHE/ort/linux-x64/libonnxruntime.so.1" "$stage/lib/"
+  copy_linux_desktop_assets "$stage"
   write_unix_wrappers "$stage" 1
   bash scripts/check-linux-package.sh "$stage"
   tar -czf "$DIST/rumi-$LABEL-$target.tar.gz" -C "$STAGE_PARENT" "rumi-$LABEL-$target"
@@ -124,6 +133,7 @@ build_linux_arm64() {
   done
   cp README.md "$stage/" 2>/dev/null || true
   cp -P "$CACHE/ort/linux-arm64/libonnxruntime.so" "$CACHE/ort/linux-arm64/libonnxruntime.so.1" "$stage/lib/"
+  copy_linux_desktop_assets "$stage"
   write_unix_wrappers "$stage" 1
   bash scripts/check-linux-package.sh "$stage"
   tar -czf "$DIST/rumi-$LABEL-$target.tar.gz" -C "$STAGE_PARENT" "rumi-$LABEL-$target"
@@ -157,6 +167,7 @@ build_linux_loong64() {
   cp README.md "$stage/" 2>/dev/null || true
   cp -L "$sys/opt/onnxruntime/lib/libonnxruntime.so" "$stage/lib/libonnxruntime.so"
   ln -sf libonnxruntime.so "$stage/lib/libonnxruntime.so.1"
+  copy_linux_desktop_assets "$stage"
   write_unix_wrappers "$stage" 1
   bash scripts/check-linux-package.sh "$stage"
   tar -czf "$DIST/rumi-$LABEL-$target.tar.gz" -C "$STAGE_PARENT" "rumi-$LABEL-$target"
@@ -177,7 +188,7 @@ build_macos() {
     CT2RS_PREBUILT_DIR="$CACHE/ct2/$target" \
     "$bg_under=-include ${SDK}/usr/include/TargetConditionals.h" \
     "$bg_hyph=-target ${target} -isysroot ${SDK} -iframework ${SDK}/System/Library/Frameworks -isystem ${SDK}/usr/include -include ${SDK}/usr/include/TargetConditionals.h" \
-    "$rf_var=-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-L${omp_dir} -C link-arg=-Wl,-rpath,@executable_path/lib -C link-arg=-Wl,-dead_strip" \
+    "$rf_var=-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-L${omp_dir} -C link-arg=-Wl,-rpath,@executable_path/lib -C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-dead_strip_dylibs" \
     nice -n 15 ionice -c 3 cargo zigbuild --release --workspace --target "$target" \
       --no-default-features --features "$PREBUILT_FEATS"
 
