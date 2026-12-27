@@ -337,6 +337,26 @@ fn is_supported_file(path: &Path) -> bool {
         .map_or(false, |ext| BATCH_EXTS.iter().any(|x| ext.eq_ignore_ascii_case(x)))
 }
 
+/// 保持原顺序追加并去重路径（防止拖放/多选重复识别同一文件）。
+pub(crate) fn extend_unique_paths(target: &mut Vec<String>, incoming: impl IntoIterator<Item = String>) -> usize {
+    let mut seen: std::collections::HashSet<String> = target.iter().cloned().collect();
+    let mut added = 0usize;
+    for p in incoming {
+        if seen.insert(p.clone()) {
+            target.push(p);
+            added += 1;
+        }
+    }
+    added
+}
+
+fn parent_dir(path: &str) -> &str {
+    Path::new(path)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("")
+}
+
 // ── CPUI 状态与界面 ──────────────────────────────────────────────────────────
 
 pub struct BatchState {
@@ -381,7 +401,7 @@ pub fn draw_batch_page(
     // 1. 消费拖拽进窗口的文件/文件夹（目录递归扫描移至后台线程防阻塞 UI）
     let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
     if !dropped.is_empty() {
-        let mut added = 0usize;
+        let mut incoming_files = Vec::new();
         for path in dropped {
             if path.is_dir() {
                 bus.spawn(move |bus| {
@@ -389,10 +409,10 @@ pub fn draw_batch_page(
                     bus.send(AppMsg::BatchFolderCollected { files, truncated });
                 });
             } else if path.is_file() && is_supported_file(&path) {
-                state.files.push(path.display().to_string());
-                added += 1;
+                incoming_files.push(path.display().to_string());
             }
         }
+        let added = extend_unique_paths(&mut state.files, incoming_files);
         if added > 0 {
             state.status = i18n::tt(i18n::k::BATCH_STATUS_SELECTED).to_string();
         }
@@ -400,7 +420,9 @@ pub fn draw_batch_page(
 
     // 2. 消费原生异步文件对话框结果（仅在关闭那一帧返回 Some）
     if let Some(paths) = ui.file_dialog_result("batch-pick-files") {
-        state.files = paths.iter().map(|p| p.display().to_string()).collect();
+        let mut next = Vec::new();
+        extend_unique_paths(&mut next, paths.iter().map(|p| p.display().to_string()));
+        state.files = next;
         state.status = i18n::tt(i18n::k::BATCH_STATUS_SELECTED).to_string();
     }
     if let Some(paths) = ui.file_dialog_result("batch-pick-folder") {
@@ -481,6 +503,9 @@ pub fn draw_batch_page(
     };
 
     let mut remove_idx: Option<usize> = None;
+    let mut clear_queue = false;
+    let mut copy_all_outs = false;
+    let mut copy_item_idx: Option<usize> = None;
 
     ui.column().w_fill().gap(12).children(|ui| {
         ui.title(t(i18n::k::PAGE_BATCH));
@@ -506,10 +531,21 @@ pub fn draw_batch_page(
             {
                 ui.show_file_dialog("batch-pick-folder", FileDialog::open_folder());
             }
+            if !files_empty
+                && ui
+                    .button(t(i18n::k::BATCH_CLEAR_QUEUE))
+                    .icon(IconName::Trash)
+                    .outline()
+                    .disabled(busy_v)
+                    .clicked()
+            {
+                clear_queue = true;
+            }
             let start_shortcut = !busy_v && !files_empty && ui.shortcut_pressed(cpui::Shortcut::command(cpui::Key::Enter));
             if ui
                 .button(&btn_start)
                 .primary()
+                .loading(busy_v)
                 .disabled(busy_v || files_empty)
                 .tooltip(crate::enter_shortcut_label())
                 .clicked()
@@ -529,6 +565,15 @@ pub fn draw_batch_page(
                 });
             }
             if results_some {
+                if ui
+                    .button(t(i18n::k::BATCH_COPY_ALL))
+                    .icon(IconName::Copy)
+                    .outline()
+                    .disabled(!has_ok)
+                    .clicked()
+                {
+                    copy_all_outs = true;
+                }
                 if ui
                     .button(t(i18n::k::BATCH_EXPORT_TXT))
                     .icon(IconName::Download)
@@ -571,6 +616,14 @@ pub fn draw_batch_page(
             }
         });
 
+        if busy_v && let Some((done, total)) = state.progress {
+            let frac = (done as f64) / (total.max(1) as f64);
+            ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.progress(frac).w_fill();
+                ui.text(format!("{done}/{total}")).text_sm().muted().mono();
+            });
+        }
+
         if !state.status.is_empty() {
             let color = if state.status.starts_with('❌') {
                 ui.theme().danger
@@ -584,39 +637,74 @@ pub fn draw_batch_page(
 
         // 文件列表或空态
         if files_empty {
-            ui.card().w_fill().p(28).gap(8).items_center().children(|ui| {
-                ui.heading(t(i18n::k::BATCH_EMPTY_TITLE));
-                ui.text(t(i18n::k::BATCH_EMPTY_SUB)).muted();
-                if ui
-                    .button(t(i18n::k::BATCH_PICK))
-                    .primary()
-                    .disabled(busy_v)
-                    .clicked()
-                {
-                    ui.show_file_dialog(
-                        "batch-pick-files",
-                        FileDialog::open_files().filter("图片 / PDF", &BATCH_EXTS),
-                    );
-                }
-            });
-        } else {
-            ui.card().w_fill().p(12).gap(6).children(|ui| {
-                for (i, f) in state.files.iter().enumerate() {
-                    ui.key((i, f.as_str()), |ui| {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text(f).text_sm().truncate();
-                            ui.spacer();
+            ui.card().w_fill().p(32).gap(8).children(|ui| {
+                ui.empty(t(i18n::k::BATCH_EMPTY_TITLE))
+                    .icon(IconName::Files)
+                    .description(t(i18n::k::BATCH_EMPTY_DROP_SUB))
+                    .children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
                             if ui
-                                .button(t(i18n::k::BATCH_REMOVE))
-                                .small()
-                                .danger()
+                                .button(t(i18n::k::BATCH_PICK))
+                                .icon(IconName::Files)
+                                .primary()
+                                .disabled(busy_v)
                                 .clicked()
                             {
-                                remove_idx = Some(i);
+                                ui.show_file_dialog(
+                                    "batch-pick-files",
+                                    FileDialog::open_files().filter("图片 / PDF", &BATCH_EXTS),
+                                );
+                            }
+                            if ui
+                                .button(t(i18n::k::BATCH_PICK_FOLDER))
+                                .icon(IconName::FolderOpen)
+                                .outline()
+                                .disabled(busy_v)
+                                .clicked()
+                            {
+                                ui.show_file_dialog("batch-pick-folder", FileDialog::open_folder());
                             }
                         });
                     });
-                }
+            });
+        } else {
+            let q_len = state.files.len();
+            let q_h = (q_len as f32 * 28.0 + 6.0).clamp(40.0, 210.0);
+            let muted_fg = ui.theme().muted_foreground;
+            ui.card().w_fill().p(12).gap(8).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.heading(t(i18n::k::BATCH_QUEUE_HEADER));
+                    ui.badge(q_len);
+                });
+                ui.scroll().w_fill().h(q_h).children(|ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        for (i, f) in state.files.iter().enumerate() {
+                            let name = short_name(f);
+                            let dir = parent_dir(f);
+                            ui.key((i, f.as_str()), |ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.icon(IconName::File).size(14).text_color(muted_fg);
+                                    ui.text(name).text_sm().font_semibold();
+                                    if !dir.is_empty() {
+                                        ui.text(dir).text_sm().muted().truncate();
+                                    }
+                                    ui.spacer();
+                                    if ui
+                                        .button(t(i18n::k::BATCH_REMOVE))
+                                        .icon(IconName::Close)
+                                        .icon_only()
+                                        .small()
+                                        .ghost()
+                                        .tooltip(t(i18n::k::BATCH_REMOVE))
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(i);
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
             });
         }
 
@@ -624,8 +712,30 @@ pub fn draw_batch_page(
         if let Some(outs) = &state.results {
             for (idx, o) in outs.iter().enumerate() {
                 ui.key(("batch-out", idx, o.path.as_str()), |ui| {
-                    ui.card().w_fill().p(12).gap(4).children(|ui| {
-                        ui.text(short_name(&o.path)).font_semibold().text_sm();
+                    ui.card().w_fill().p(12).gap(6).children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(short_name(&o.path)).font_semibold().text_sm();
+                            if o.error.is_some() {
+                                ui.badge(t(i18n::k::BATCH_FAIL_BADGE)).danger();
+                            } else {
+                                let lines_n = o.all_text().len();
+                                ui.badge(i18n::fill(t(i18n::k::BATCH_LINES_BADGE), lines_n))
+                                    .success();
+                            }
+                            ui.spacer();
+                            if o.error.is_none()
+                                && ui
+                                    .button(t(i18n::k::BATCH_COPY_ITEM))
+                                    .icon(IconName::Copy)
+                                    .icon_only()
+                                    .small()
+                                    .outline()
+                                    .tooltip(t(i18n::k::BATCH_COPY_ITEM))
+                                    .clicked()
+                            {
+                                copy_item_idx = Some(idx);
+                            }
+                        });
                         if let Some(e) = &o.error {
                             let danger = ui.theme().danger;
                             ui.text(format!("❌ {e}")).text_sm().text_color(danger);
@@ -708,6 +818,37 @@ pub fn draw_batch_page(
         }
     });
 
+    if clear_queue {
+        state.files.clear();
+        state.results = None;
+        state.progress = None;
+        state.status.clear();
+        ui.toast(t(i18n::k::TOAST_CLEARED)).primary();
+    }
+    if copy_all_outs {
+        if let Some(outs) = &state.results {
+            match crate::copy_text(&export_txt(outs)) {
+                Ok(()) => {
+                    ui.toast(t(i18n::k::BATCH_COPIED_TOAST)).success();
+                }
+                Err(e) => {
+                    state.status = i18n::fill(i18n::tt(i18n::k::COPY_FAIL), e);
+                }
+            }
+        }
+    }
+    if let Some(idx) = copy_item_idx {
+        if let Some(o) = state.results.as_ref().and_then(|rs| rs.get(idx)) {
+            match crate::copy_text(&o.all_text().join("\n")) {
+                Ok(()) => {
+                    ui.toast(t(i18n::k::TOAST_COPIED)).success();
+                }
+                Err(e) => {
+                    state.status = i18n::fill(i18n::tt(i18n::k::COPY_FAIL), e);
+                }
+            }
+        }
+    }
     if let Some(i) = remove_idx {
         if i < state.files.len() {
             state.files.remove(i);
@@ -718,6 +859,17 @@ pub fn draw_batch_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extend_unique_paths_deduplicates_preserving_order() {
+        let mut list = vec!["/a.png".to_string(), "/b.pdf".to_string()];
+        let added = extend_unique_paths(
+            &mut list,
+            vec!["/b.pdf".into(), "/c.jpg".into(), "/a.png".into(), "/c.jpg".into()],
+        );
+        assert_eq!(added, 1);
+        assert_eq!(list, vec!["/a.png", "/b.pdf", "/c.jpg"]);
+    }
 
     #[test]
     fn render_batch_reports_missing_file_and_continues() {

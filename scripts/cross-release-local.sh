@@ -175,8 +175,10 @@ build_linux_loong64() {
 
 build_macos() {
   local target="$1" arch="$2" ort_rid="$3" omp_sub="$4"
+  local ver="${LABEL#v}"
   local omp_dir="$CACHE/macos-omp/$omp_sub"
-  local stage="$STAGE_PARENT/rumi-$LABEL-$target"
+  local dmg_path="$DIST/Rumi-OCR-${ver}-${omp_sub}.dmg"
+  local work="$STAGE_PARENT/dmg-work-$target"
   local rf_var="CARGO_TARGET_$(echo "$target" | tr '[:lower:]-' '[:upper:]_')_RUSTFLAGS"
   local bg_under="BINDGEN_EXTRA_CLANG_ARGS_$(echo "$target" | tr '-' '_')"
   local bg_hyph="BINDGEN_EXTRA_CLANG_ARGS_${target}"
@@ -189,22 +191,182 @@ build_macos() {
     "$bg_under=-include ${SDK}/usr/include/TargetConditionals.h" \
     "$bg_hyph=-target ${target} -isysroot ${SDK} -iframework ${SDK}/System/Library/Frameworks -isystem ${SDK}/usr/include -include ${SDK}/usr/include/TargetConditionals.h" \
     "$rf_var=-C link-arg=-F${SDK}/System/Library/Frameworks -C link-arg=-L${SDK}/usr/lib -C link-arg=-L${omp_dir} -C link-arg=-Wl,-rpath,@executable_path/lib -C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-dead_strip_dylibs" \
-    nice -n 15 ionice -c 3 cargo zigbuild --release --workspace --target "$target" \
+    nice -n 15 ionice -c 3 cargo zigbuild --release -p rumi-ui --target "$target" \
       --no-default-features --features "$PREBUILT_FEATS"
 
-  clean_stage "$stage" && mkdir -p "$stage/lib"
-  for b in "${BINS[@]}"; do
-    local bin="target/$target/release/$b"
-    python3 "$AUDIT" macos "$bin" --arch "$arch"
-    cp "$bin" "$stage/"
-  done
-  cp README.md "$stage/" 2>/dev/null || true
-  cp "$CACHE/ort/$ort_rid/libonnxruntime.dylib" "$stage/lib/libonnxruntime.${ORT_VERSION}.dylib"
-  ln -sf "libonnxruntime.${ORT_VERSION}.dylib" "$stage/lib/libonnxruntime.dylib"
-  cp "$omp_dir/libomp.dylib" "$stage/lib/libomp.dylib"
-  chmod 755 "$stage/lib/libonnxruntime.${ORT_VERSION}.dylib" "$stage/lib/libomp.dylib"
-  write_unix_wrappers "$stage" 0
-  tar -czf "$DIST/rumi-$LABEL-$target.tar.gz" -C "$STAGE_PARENT" "rumi-$LABEL-$target"
+  local bin="target/$target/release/rumi-ui"
+  python3 "$AUDIT" macos "$bin" --arch "$arch"
+
+  python3 - "$bin" "$ver" "$arch" "$CACHE/ort/$ort_rid/libonnxruntime.dylib" \
+    "$omp_dir/libomp.dylib" "$ORT_VERSION" "ui/assets/AppIcon.icns" \
+    "$CACHE/bin/dmg" "$AUDIT" "$work" "$dmg_path" <<'PY'
+import hashlib, os, shutil, stat, struct, subprocess, sys
+
+(bin_src, ver, arch_audit, ort_src, omp_src, ort_ver,
+ icns_src, dmg_bin, audit_py, work, dmg_path) = sys.argv[1:]
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def run(cmd, check=True):
+    res = subprocess.run(cmd, text=True, capture_output=True)
+    if check and res.returncode != 0:
+        print(res.stdout)
+        print(res.stderr, file=sys.stderr)
+        raise RuntimeError(f"Command failed ({res.returncode}): {cmd}")
+    return res
+
+info_plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>CFBundleDevelopmentRegion</key>
+\t<string>zh_CN</string>
+\t<key>CFBundleName</key>
+\t<string>Rumi OCR</string>
+\t<key>CFBundleDisplayName</key>
+\t<string>Rumi OCR</string>
+\t<key>CFBundleIdentifier</key>
+\t<string>io.github.dwdcth.rumi-ocr</string>
+\t<key>CFBundleVersion</key>
+\t<string>{ver}</string>
+\t<key>CFBundleShortVersionString</key>
+\t<string>{ver}</string>
+\t<key>CFBundleInfoDictionaryVersion</key>
+\t<string>6.0</string>
+\t<key>CFBundlePackageType</key>
+\t<string>APPL</string>
+\t<key>CFBundleSignature</key>
+\t<string>????</string>
+\t<key>CFBundleExecutable</key>
+\t<string>rumi-ui</string>
+\t<key>CFBundleIconFile</key>
+\t<string>AppIcon</string>
+\t<key>LSMinimumSystemVersion</key>
+\t<string>11.0</string>
+\t<key>LSApplicationCategoryType</key>
+\t<string>public.app-category.productivity</string>
+\t<key>NSHighResolutionCapable</key>
+\t<true/>
+\t<key>NSSupportsAutomaticGraphicsSwitching</key>
+\t<true/>
+\t<key>NSScreenCaptureUsageDescription</key>
+\t<string>Rumi OCR 需要屏幕录制权限以进行全屏、区域和窗口截图识别。</string>
+</dict>
+</plist>
+"""
+
+if os.path.exists(work):
+    shutil.rmtree(work)
+stage = os.path.join(work, "stage")
+verify_dir = os.path.join(work, "verify")
+app_contents = os.path.join(stage, "Rumi OCR.app", "Contents")
+macos_dir = os.path.join(app_contents, "MacOS")
+lib_dir = os.path.join(macos_dir, "lib")
+res_dir = os.path.join(app_contents, "Resources")
+os.makedirs(lib_dir, exist_ok=True)
+os.makedirs(res_dir, exist_ok=True)
+
+with open(os.path.join(app_contents, "Info.plist"), "w", encoding="utf-8") as f:
+    f.write(info_plist)
+with open(os.path.join(app_contents, "PkgInfo"), "wb") as f:
+    f.write(b"APPL????")
+shutil.copy2(icns_src, os.path.join(res_dir, "AppIcon.icns"))
+
+bin_dst = os.path.join(macos_dir, "rumi-ui")
+shutil.copy2(bin_src, bin_dst)
+os.chmod(bin_dst, 0o755)
+
+ort_name = f"libonnxruntime.{ort_ver}.dylib"
+ort_dst = os.path.join(lib_dir, ort_name)
+shutil.copy2(ort_src, ort_dst)
+os.chmod(ort_dst, 0o755)
+os.symlink(ort_name, os.path.join(lib_dir, "libonnxruntime.dylib"))
+
+omp_dst = os.path.join(lib_dir, "libomp.dylib")
+shutil.copy2(omp_src, omp_dst)
+os.chmod(omp_dst, 0o755)
+
+os.symlink("/Applications", os.path.join(stage, "Applications"))
+
+raw_iso = os.path.join(work, "raw.iso")
+hfs_path = os.path.join(work, "HFSPLUS_Hybrid.hfs")
+run(["xorriso", "-as", "mkisofs", "-V", "Rumi OCR", "-hfsplus",
+     "-apm-block-size", "2048", "-R", "-D", "-no-pad", "-o", raw_iso, stage])
+
+with open(raw_iso, "rb") as f:
+    ddm = f.read(4)
+    bsz = struct.unpack(">H", ddm[2:4])[0]
+    assert ddm[:2] == b"ER" and bsz == 2048
+    found = None
+    i = 1
+    while True:
+        f.seek(bsz * i)
+        ent = f.read(512)
+        if ent[:2] != b"PM":
+            break
+        _, _, map_blks, start_blk, blk_cnt = struct.unpack(">2sHIII", ent[:16])
+        if ent[48:80].split(b"\x00", 1)[0] == b"Apple_HFS":
+            found = (start_blk * bsz, blk_cnt * bsz)
+            break
+        i += 1
+        if i > map_blks:
+            break
+    assert found is not None
+    off, length = found
+    f.seek(off)
+    remaining = length
+    with open(hfs_path, "wb") as out:
+        while remaining > 0:
+            chunk = f.read(min(1 << 20, remaining))
+            if not chunk:
+                raise RuntimeError("Truncated raw.iso")
+            out.write(chunk)
+            remaining -= len(chunk)
+
+with open(hfs_path, "rb") as f:
+    f.seek(1024)
+    vhb = f.read(512)
+assert vhb[:2] in (b"H+", b"HX")
+block_size, total_blocks = struct.unpack(">II", vhb[40:48])
+vol_size = block_size * total_blocks
+
+run(["/sbin/fsck.hfsplus", "-y", hfs_path], check=False)
+os.truncate(hfs_path, vol_size)
+res_n = run(["/sbin/fsck.hfsplus", "-n", hfs_path], check=True)
+assert "The volume Rumi OCR appears to be OK." in (res_n.stdout + res_n.stderr)
+
+new_dmg = dmg_path + ".new"
+if os.path.exists(new_dmg):
+    os.remove(new_dmg)
+run([dmg_bin, hfs_path, new_dmg])
+res_t = run(["7z", "t", new_dmg], check=True)
+combined_t = res_t.stdout + res_t.stderr
+assert "Everything is Ok" in combined_t and "Warning" not in combined_t and "Error" not in combined_t
+
+os.makedirs(verify_dir, exist_ok=True)
+run(["7z", "x", "-y", f"-o{verify_dir}", new_dmg])
+v_root = os.path.join(verify_dir, "Rumi OCR")
+v_contents = os.path.join(v_root, "Rumi OCR.app", "Contents")
+v_bin = os.path.join(v_contents, "MacOS", "rumi-ui")
+v_icns = os.path.join(v_contents, "Resources", "AppIcon.icns")
+assert sha256(bin_src) == sha256(v_bin)
+assert sha256(icns_src) == sha256(v_icns)
+assert stat.S_IMODE(os.lstat(v_bin).st_mode) == 0o755
+assert os.path.islink(os.path.join(v_root, "Applications"))
+assert os.readlink(os.path.join(v_contents, "MacOS", "lib", "libonnxruntime.dylib")) == ort_name
+with open(hfs_path, "rb") as f:
+    assert b"/Applications" in f.read()
+
+print(run(["python3", audit_py, "macos", v_bin, "--arch", arch_audit]).stdout.strip())
+os.replace(new_dmg, dmg_path)
+shutil.rmtree(work)
+print(f"DMG OK: {dmg_path} ({os.path.getsize(dmg_path)} bytes)")
+PY
 }
 
 build_windows_msvc() {
@@ -256,7 +418,7 @@ done
   cd "$DIST"
   archives=()
   shopt -s nullglob
-  for f in "rumi-$LABEL-"*.tar.gz "rumi-$LABEL-"*.zip; do
+  for f in "rumi-$LABEL-"*.tar.gz "rumi-$LABEL-"*.zip "Rumi-OCR-${LABEL#v}-"*.dmg; do
     archives+=("$f")
   done
   if [ "${#archives[@]}" -gt 0 ]; then

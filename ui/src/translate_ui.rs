@@ -71,6 +71,7 @@ pub(crate) mod tr {
     pub const DOC_NOTE: &str = "translate.doc_note";
     pub const DOC_FAILED: &str = "translate.doc_failed";
     pub const DOC_FILTER: &str = "translate.doc_filter";
+    #[allow(dead_code)]
     pub const SET_SECTION: &str = "settings.translate";
     pub const SET_ENGINE: &str = "settings.translate.engine";
     pub const SET_COMPUTE: &str = "settings.translate.compute";
@@ -742,6 +743,36 @@ pub fn draw_translate_page(
     let mut goto_settings = false;
     let t = |k: &'static str| i18n::ts(lang_code, k);
 
+    // 消费拖拽进窗口的文档文件
+    let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
+    if !dropped.is_empty() && !st.running {
+        let valid_docs: Vec<PathBuf> = dropped
+            .into_iter()
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().is_some_and(|ext| {
+                        doc_filter_extensions()
+                            .iter()
+                            .any(|x| ext.eq_ignore_ascii_case(x))
+                    })
+            })
+            .collect();
+        if valid_docs.is_empty() {
+            st.doc_err = Some(t(i18n::k::TR_DROP_BAD_EXT).to_string());
+        } else if valid_docs.len() == 1 {
+            let input = valid_docs[0].clone();
+            let out_name = default_doc_out(&input)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "translation.bilingual.md".to_string());
+            let dir = input.parent().map(Path::to_path_buf);
+            st.pending_single_doc = Some(input);
+            st.open_save_dialog = Some((out_name, dir));
+        } else {
+            st.start_doc_batch(valid_docs, bus);
+        }
+    }
+
     // 消费上一帧触发的「保存单文档」请求
     if let Some((out_name, dir)) = st.open_save_dialog.take() {
         let mut dlg = FileDialog::save_file()
@@ -815,7 +846,7 @@ pub fn draw_translate_page(
             // 工具行：源 ⇄ 目标 + 引擎 + 布局 + 文档 + 翻译
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text(t(tr::FROM)).text_sm().muted();
-                if ui.select(&mut st.from_sel, &from_opts).w(120).changed() {
+                if ui.select(&mut st.from_sel, &from_opts).w(130).changed() {
                     let v = st.from_sel.clone();
                     let _ = settings::update(move |s| {
                         s.translate.last_from = v;
@@ -845,7 +876,7 @@ pub fn draw_translate_page(
                 }
 
                 ui.text(t(tr::TO)).text_sm().muted();
-                if ui.select(&mut st.to_sel, &to_opts).w(120).changed() {
+                if ui.select(&mut st.to_sel, &to_opts).w(130).changed() {
                     let v = st.to_sel.clone();
                     let _ = settings::update(move |s| {
                         s.translate.last_to = v;
@@ -855,7 +886,7 @@ pub fn draw_translate_page(
 
                 ui.spacer();
                 ui.text(t(tr::ENGINE)).text_sm().muted();
-                if ui.select(&mut st.engine_sel, &engine_opts).w(150).changed() {
+                if ui.select(&mut st.engine_sel, &engine_opts).w(200).changed() {
                     let v = st.engine_sel.clone();
                     let _ = settings::update(move |s| {
                         s.translate.engine = v;
@@ -874,7 +905,7 @@ pub fn draw_translate_page(
                 ui.text(t(tr::SET_LAYOUT)).text_sm().muted();
                 if ui
                     .select(&mut st.doc_layout, &layout_opts)
-                    .w(120)
+                    .w(270)
                     .disabled(st.running)
                     .changed()
                 {
@@ -923,6 +954,11 @@ pub fn draw_translate_page(
 
             // 文档翻译进度 / 状态 / 错误
             if st.doc_running {
+                let frac = st
+                    .doc_prog
+                    .as_ref()
+                    .map(|(done, total, _)| (*done as f64) / ((*total).max(1) as f64));
+                ui.progress(frac).w_fill();
                 let prog_text = match &st.doc_prog {
                     Some((done, total, Some(ch))) => i18n::ts(lang_code, tr::DOC_PROGRESS_CH)
                         .replace("{p}", ch)
@@ -941,47 +977,147 @@ pub fn draw_translate_page(
                 ui.text(st.doc_status.clone()).text_sm().muted();
             }
 
-            // 源文本
-            ui.textarea(&mut st.source)
-                .placeholder(t(tr::SOURCE_PH))
-                .multiline(8)
-                .w_fill();
+            // 宽屏双栏对照，窄屏上下堆叠
+            let side_by_side = ui.window_size().0 >= 920.0;
+            let text_rows = if side_by_side { 11 } else { 7 };
+            let src_chars = st.source.chars().count();
+            let res_chars = st.result.chars().count();
+            let mut copy_clicked = false;
+            let mut paste_clicked = false;
+            let mut clear_clicked = false;
+            let copy_shortcut = !st.result.is_empty()
+                && ui.shortcut_pressed(cpui::Shortcut::command('c').shift());
 
-            // 结果工具栏
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text(t(tr::RESULT_PH)).text_sm().muted();
-                ui.spacer();
-                if st.copied_ok {
-                    ui.badge(t(i18n::k::BTN_COPIED)).success();
+            let draw_source = |ui: &mut Ui<'_>,
+                               source: &mut String,
+                               paste_clicked: &mut bool,
+                               clear_clicked: &mut bool| {
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text(t(i18n::k::TR_SOURCE_LABEL))
+                            .text_sm()
+                            .font_semibold();
+                        ui.text(i18n::fill(t(i18n::k::TR_CHAR_COUNT), src_chars))
+                            .text_sm()
+                            .muted();
+                        ui.spacer();
+                        if ui
+                            .button(t(i18n::k::TR_PASTE))
+                            .icon(IconName::Clipboard)
+                            .small()
+                            .outline()
+                            .clicked()
+                        {
+                            *paste_clicked = true;
+                        }
+                        if ui
+                            .button(t(i18n::k::TR_CLEAR))
+                            .icon(IconName::Eraser)
+                            .small()
+                            .ghost()
+                            .disabled(source.is_empty())
+                            .clicked()
+                        {
+                            *clear_clicked = true;
+                        }
+                    });
+                    ui.textarea(source)
+                        .placeholder(t(tr::SOURCE_PH))
+                        .multiline(text_rows)
+                        .w_fill();
+                });
+            };
+
+            let draw_result = |ui: &mut Ui<'_>,
+                               result: &mut String,
+                               copied_ok: bool,
+                               elapsed: &str,
+                               copy_clicked: &mut bool| {
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text(t(i18n::k::TR_RESULT_LABEL))
+                            .text_sm()
+                            .font_semibold();
+                        if res_chars > 0 {
+                            ui.text(i18n::fill(t(i18n::k::TR_CHAR_COUNT), res_chars))
+                                .text_sm()
+                                .muted();
+                        }
+                        ui.spacer();
+                        if copied_ok {
+                            ui.badge(t(i18n::k::BTN_COPIED)).success();
+                        }
+                        if !elapsed.is_empty() {
+                            ui.text(elapsed).text_sm().muted();
+                        }
+                        if ui
+                            .button(t(tr::COPY))
+                            .icon(IconName::Copy)
+                            .small()
+                            .outline()
+                            .disabled(result.is_empty())
+                            .tooltip(crate::shift_shortcut_label("C"))
+                            .clicked()
+                        {
+                            *copy_clicked = true;
+                        }
+                    });
+                    ui.textarea(result)
+                        .read_only()
+                        .placeholder(t(tr::RESULT_PH))
+                        .multiline(text_rows)
+                        .w_fill();
+                });
+            };
+
+            if side_by_side {
+                ui.row().w_fill().gap(12).children(|ui| {
+                    draw_source(ui, &mut st.source, &mut paste_clicked, &mut clear_clicked);
+                    draw_result(
+                        ui,
+                        &mut st.result,
+                        st.copied_ok,
+                        &st.elapsed,
+                        &mut copy_clicked,
+                    );
+                });
+            } else {
+                draw_source(ui, &mut st.source, &mut paste_clicked, &mut clear_clicked);
+                draw_result(
+                    ui,
+                    &mut st.result,
+                    st.copied_ok,
+                    &st.elapsed,
+                    &mut copy_clicked,
+                );
+            }
+
+            if paste_clicked {
+                if let Some(txt) = ui.clipboard_text().or_else(|| {
+                    crate::clipboard().ok().and_then(|mut c| c.get_text().ok())
+                }) {
+                    st.source = txt;
+                    st.result_err = None;
+                    st.copied_ok = false;
                 }
-                if !st.elapsed.is_empty() {
-                    ui.text(st.elapsed.clone()).text_sm().muted();
-                }
-                let copy_shortcut = !st.result.is_empty()
-                    && ui.shortcut_pressed(cpui::Shortcut::command('c').shift());
-                if ui
-                    .button(t(tr::COPY))
-                    .icon(IconName::Copy)
-                    .small()
-                    .outline()
-                    .disabled(st.result.is_empty())
-                    .tooltip(crate::shift_shortcut_label("C"))
-                    .clicked()
-                    || copy_shortcut
-                {
-                    match crate::copy_text(&st.result) {
-                        Ok(()) => st.copied_ok = true,
-                        Err(e) => st.result_err = Some(e),
+            }
+            if clear_clicked {
+                st.source.clear();
+                st.result.clear();
+                st.elapsed.clear();
+                st.result_err = None;
+                st.copied_ok = false;
+                ui.toast(t(i18n::k::TOAST_CLEARED)).primary();
+            }
+            if copy_clicked || copy_shortcut {
+                match crate::copy_text(&st.result) {
+                    Ok(()) => {
+                        st.copied_ok = true;
+                        ui.toast(t(i18n::k::TOAST_COPIED)).success();
                     }
+                    Err(e) => st.result_err = Some(e),
                 }
-            });
-
-            // 译文只读区
-            ui.textarea(&mut st.result)
-                .read_only()
-                .placeholder(t(tr::RESULT_PH))
-                .multiline(7)
-                .w_fill();
+            }
 
             if let Some(err) = &st.result_err {
                 let danger = ui.theme().danger;
@@ -1093,6 +1229,7 @@ pub fn draw_translate_page(
                                     .replace("{p2}", &mb_of(tot).to_string());
                                 ui.text(txt).text_sm().muted();
                             } else {
+                                ui.progress(None::<f64>).w(110);
                                 ui.text(format!("{} MB", mb_of(d))).text_sm().muted();
                             }
                         } else if ui

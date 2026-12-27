@@ -125,6 +125,7 @@ pub mod k {
     pub const HIST_EMPTY: &str = "hist.empty";
     pub const HIST_RESTORE_HINT: &str = "hist.restore_hint";
     pub const SEL_COPIED: &str = "sel.copied";
+    #[allow(dead_code)]
     pub const SEL_HINT: &str = "sel.hint";
 
     // 历史条目相对时间
@@ -188,6 +189,7 @@ pub mod k {
     pub const SET_SOUND_HINT: &str = "set.sound_hint";
     pub const SET_HIDE_ON_CAPTURE: &str = "set.hide_on_capture";
     pub const SET_HIDE_ON_CAPTURE_HINT: &str = "set.hide_on_capture_hint";
+    #[cfg(test)]
     pub const SET_IGNORE: &str = "set.ignore";
     pub const SET_IGNORE_HINT: &str = "set.ignore_hint";
     pub const SET_SAVE: &str = "set.save";
@@ -201,6 +203,7 @@ pub mod k {
     pub const BATCH_REMOVE: &str = "batch.remove";
     pub const BATCH_WITH_QR: &str = "batch.with_qr";
     pub const BATCH_EMPTY_TITLE: &str = "batch.empty_title";
+    #[allow(dead_code)]
     pub const BATCH_EMPTY_SUB: &str = "batch.empty_sub";
     pub const BATCH_QR_TITLE: &str = "batch.qr_title";
     pub const BATCH_QR_TEXT: &str = "batch.qr_text";
@@ -354,6 +357,104 @@ pub mod k {
     #[cfg(test)]
     pub const SET_THREAD_LOST: &str = "set.thread_lost";
     pub const SET_EFFECT_TIP: &str = "set.effect_tip";
+
+    // ── 侧栏快捷操作 / Toast / 拖放提示 ──
+    pub const SIDEBAR_THEME_LIGHT: &str = "sidebar.theme_light";
+    pub const SIDEBAR_THEME_DARK: &str = "sidebar.theme_dark";
+    pub const SIDEBAR_HOTKEY_PAUSE: &str = "sidebar.hotkey_pause";
+    pub const SIDEBAR_HOTKEY_RESUME: &str = "sidebar.hotkey_resume";
+    pub const SIDEBAR_SHORTCUTS: &str = "sidebar.shortcuts";
+    pub const TOAST_THEME_LIGHT: &str = "toast.theme_light";
+    pub const TOAST_THEME_DARK: &str = "toast.theme_dark";
+    pub const TOAST_HOTKEY_PAUSED: &str = "toast.hotkey_paused";
+    pub const TOAST_HOTKEY_RESUMED: &str = "toast.hotkey_resumed";
+    pub const TOAST_COPIED: &str = "toast.copied";
+    pub const TOAST_SAVED: &str = "toast.saved";
+    pub const TOAST_CLEARED: &str = "toast.cleared";
+    pub const TOAST_EXPORTED: &str = "toast.exported";
+    pub const DROP_HINT_MAIN: &str = "drop.main";
+    pub const DROP_HINT_BATCH: &str = "drop.batch";
+    pub const DROP_HINT_TRANSLATE: &str = "drop.translate";
+
+    // ── 快捷键一览弹窗 ──
+    pub const HELP_TITLE: &str = "help.title";
+    pub const HELP_SEC_GLOBAL: &str = "help.sec_global";
+    pub const HELP_SEC_MAIN: &str = "help.sec_main";
+    pub const HELP_SEC_BATCH_TR: &str = "help.sec_batch_tr";
+    pub const HELP_SEC_SETTINGS: &str = "help.sec_settings";
+    pub const HELP_CLOSE: &str = "help.close";
+    pub const HELP_HK_CAPTURE: &str = "help.hk_capture";
+    pub const HELP_HK_TABS: &str = "help.hk_tabs";
+    pub const HELP_HK_CLOSE: &str = "help.hk_close";
+    pub const HELP_HK_QUIT: &str = "help.hk_quit";
+    pub const HELP_HK_MINIMIZE: &str = "help.hk_minimize";
+    pub const HELP_HK_SHORTCUTS: &str = "help.hk_shortcuts";
+    pub const HELP_HK_REGION: &str = "help.hk_region";
+    pub const HELP_HK_FULL: &str = "help.hk_full";
+    pub const HELP_HK_PASTE: &str = "help.hk_paste";
+    pub const HELP_HK_OPEN: &str = "help.hk_open";
+    pub const HELP_HK_RERUN: &str = "help.hk_rerun";
+    pub const HELP_HK_IGNORE: &str = "help.hk_ignore";
+    pub const HELP_HK_COPY_ALL: &str = "help.hk_copy_all";
+    pub const HELP_HK_SEND_TR: &str = "help.hk_send_tr";
+    pub const HELP_HK_ESC: &str = "help.hk_esc";
+    pub const HELP_HK_RUN_ACTION: &str = "help.hk_run_action";
+    pub const HELP_HK_COPY_TR: &str = "help.hk_copy_tr";
+    pub const HELP_HK_SAVE: &str = "help.hk_save";
+
+    // ── 识别页交互升级 ──
+    pub const BTN_OPEN_IMAGE: &str = "btn.open_image";
+    pub const BTN_RERUN_OCR: &str = "btn.rerun_ocr";
+    pub const BTN_CLEAR: &str = "btn.clear";
+    pub const BTN_EXPORT_TXT: &str = "btn.export_txt";
+    pub const BTN_IGNORE_REGIONS: &str = "btn.ignore_regions";
+    pub const BTN_IGNORE_REGIONS_ON: &str = "btn.ignore_regions_on";
+    pub const BTN_IGNORE_REGIONS_TIP: &str = "btn.ignore_regions_tip";
+    pub const BTN_IGNORE_CLEAR: &str = "btn.ignore_clear";
+    pub const IGNORE_EDIT_HINT: &str = "ignore.edit_hint";
+    pub const IGNORE_ADDED: &str = "ignore.added";
+    pub const IGNORE_CLEARED: &str = "ignore.cleared";
+    pub const PREVIEW_SHOW_BOXES: &str = "preview.show_boxes";
+    pub const PREVIEW_HIDE_BOXES: &str = "preview.hide_boxes";
+    pub const PREVIEW_CLICK_TIP: &str = "preview.click_tip";
+    pub const RESULTS_SEARCH_PH: &str = "results.search_ph";
+    pub const RESULTS_MATCH_COUNT: &str = "results.match_count";
+    pub const RESULTS_NO_MATCH: &str = "results.no_match";
+    pub const HIST_COPY_TIP: &str = "hist.copy_tip";
+    pub const HIST_SEARCH_PH: &str = "hist.search_ph";
+    pub const HIST_TOGGLE_TIP: &str = "hist.toggle_tip";
+
+    // ── 批量页交互升级 ──
+    pub const BATCH_CLEAR_QUEUE: &str = "batch.clear_queue";
+    pub const BATCH_QUEUE_HEADER: &str = "batch.queue_header";
+    pub const BATCH_COPY_ALL: &str = "batch.copy_all";
+    pub const BATCH_COPY_ITEM: &str = "batch.copy_item";
+    pub const BATCH_EMPTY_DROP_SUB: &str = "batch.empty_drop_sub";
+    pub const BATCH_LINES_BADGE: &str = "batch.lines_badge";
+    pub const BATCH_FAIL_BADGE: &str = "batch.fail_badge";
+    pub const BATCH_COPIED_TOAST: &str = "batch.copied_toast";
+
+    // ── 翻译页交互升级 ──
+    pub const TR_SOURCE_LABEL: &str = "translate.source_label";
+    pub const TR_RESULT_LABEL: &str = "translate.result_label";
+    pub const TR_PASTE: &str = "translate.paste";
+    pub const TR_CLEAR: &str = "translate.clear";
+    pub const TR_CHAR_COUNT: &str = "translate.char_count";
+    pub const TR_DROP_BAD_EXT: &str = "translate.drop_bad_ext";
+
+    // ── 设置页分段与去硬编码 ──
+    pub const SET_SEC_GENERAL: &str = "settings.sec_general";
+    pub const SET_SEC_FILTER: &str = "settings.sec_filter";
+    pub const SET_SEC_TRANSLATE: &str = "settings.sec_translate";
+    pub const SET_UNSAVED: &str = "settings.unsaved";
+    pub const SET_CONFIG_FILE: &str = "settings.config_file";
+    pub const SET_LOG_FILE: &str = "settings.log_file";
+    pub const SET_HOTKEY_HINT: &str = "settings.hotkey_hint";
+    pub const SET_PORT_HINT: &str = "settings.port_hint";
+    pub const SET_LANG_HINT: &str = "settings.lang_hint";
+    pub const SET_ENG_OK: &str = "settings.eng_ok";
+    pub const SET_ENG_WARN: &str = "settings.eng_warn";
+    pub const SET_ENG_BAD: &str = "settings.eng_bad";
 }
 
 // ── 词条表：JSON 资源文件（ui/assets/i18n/），编译期嵌入 ────────────────────
@@ -539,5 +640,46 @@ mod tests {
         assert_eq!(lang(), "zh_CN");
         assert_eq!(tt(k::TRAY_QUIT), "退出");
         set_lang("zh_CN");
+    }
+
+    #[test]
+    fn ui_ux_keys_exist_in_both_langs() {
+        for key in [
+            k::SIDEBAR_THEME_LIGHT, k::SIDEBAR_THEME_DARK,
+            k::SIDEBAR_HOTKEY_PAUSE, k::SIDEBAR_HOTKEY_RESUME, k::SIDEBAR_SHORTCUTS,
+            k::TOAST_THEME_LIGHT, k::TOAST_THEME_DARK,
+            k::TOAST_HOTKEY_PAUSED, k::TOAST_HOTKEY_RESUMED,
+            k::TOAST_COPIED, k::TOAST_SAVED, k::TOAST_CLEARED, k::TOAST_EXPORTED,
+            k::DROP_HINT_MAIN, k::DROP_HINT_BATCH, k::DROP_HINT_TRANSLATE,
+            k::HELP_TITLE, k::HELP_SEC_GLOBAL, k::HELP_SEC_MAIN,
+            k::HELP_SEC_BATCH_TR, k::HELP_SEC_SETTINGS, k::HELP_CLOSE,
+            k::HELP_HK_CAPTURE, k::HELP_HK_TABS, k::HELP_HK_CLOSE,
+            k::HELP_HK_QUIT, k::HELP_HK_MINIMIZE, k::HELP_HK_SHORTCUTS,
+            k::HELP_HK_REGION, k::HELP_HK_FULL, k::HELP_HK_PASTE,
+            k::HELP_HK_OPEN, k::HELP_HK_RERUN, k::HELP_HK_IGNORE,
+            k::HELP_HK_COPY_ALL, k::HELP_HK_SEND_TR, k::HELP_HK_ESC,
+            k::HELP_HK_RUN_ACTION, k::HELP_HK_COPY_TR, k::HELP_HK_SAVE,
+            k::BTN_OPEN_IMAGE, k::BTN_RERUN_OCR, k::BTN_CLEAR, k::BTN_EXPORT_TXT,
+            k::BTN_IGNORE_REGIONS, k::BTN_IGNORE_REGIONS_ON, k::BTN_IGNORE_REGIONS_TIP,
+            k::BTN_IGNORE_CLEAR, k::IGNORE_EDIT_HINT, k::IGNORE_ADDED, k::IGNORE_CLEARED,
+            k::PREVIEW_SHOW_BOXES, k::PREVIEW_HIDE_BOXES, k::PREVIEW_CLICK_TIP,
+            k::RESULTS_SEARCH_PH, k::RESULTS_MATCH_COUNT, k::RESULTS_NO_MATCH,
+            k::HIST_COPY_TIP, k::HIST_SEARCH_PH, k::HIST_TOGGLE_TIP,
+            k::BATCH_CLEAR_QUEUE, k::BATCH_QUEUE_HEADER, k::BATCH_COPY_ALL,
+            k::BATCH_COPY_ITEM, k::BATCH_EMPTY_DROP_SUB, k::BATCH_LINES_BADGE,
+            k::BATCH_FAIL_BADGE, k::BATCH_COPIED_TOAST,
+            k::TR_SOURCE_LABEL, k::TR_RESULT_LABEL, k::TR_PASTE,
+            k::TR_CLEAR, k::TR_CHAR_COUNT, k::TR_DROP_BAD_EXT,
+            k::SET_SEC_GENERAL, k::SET_SEC_FILTER, k::SET_SEC_TRANSLATE,
+            k::SET_UNSAVED, k::SET_CONFIG_FILE, k::SET_LOG_FILE,
+            k::SET_HOTKEY_HINT, k::SET_PORT_HINT, k::SET_LANG_HINT,
+            k::SET_ENG_OK, k::SET_ENG_WARN, k::SET_ENG_BAD,
+        ] {
+            let z = zh(key);
+            assert_ne!(z, key, "zh 表缺词：{key}");
+            assert!(!z.is_empty(), "zh 表空词：{key}");
+            let e = en(key).unwrap_or_else(|| panic!("en 表缺词：{key}"));
+            assert!(!e.is_empty(), "en 表空词：{key}");
+        }
     }
 }

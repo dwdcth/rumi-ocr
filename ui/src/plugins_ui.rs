@@ -249,29 +249,32 @@ pub fn draw_plugins_page(
         crate::draw_page_status_line(ui, page_status);
 
         if state.names.is_empty() {
-            ui.card().w_fill().p(28).gap(6).items_center().children(|ui| {
-                ui.heading("没有可用插件");
-                ui.text("plugins/ 下没有插件。把 Umi 插件目录（含 __init__.py）放进来后点“刷新列表”。")
-                    .muted();
+            ui.card().w_fill().p(32).gap(6).children(|ui| {
+                ui.empty("没有可用插件")
+                    .icon(IconName::Package)
+                    .description("plugins/ 下没有插件。把 Umi 插件目录（含 __init__.py）放进来后点「刷新列表」。");
             });
         } else {
             ui.flow().w_fill().gap(8).children(|ui| {
                 for (idx, name) in state.names.iter().enumerate() {
-                    let active = idx == state.selected;
-                    let btn = ui.button(name).small();
-                    let clicked = if active {
-                        btn.primary().clicked()
-                    } else {
-                        btn.outline().clicked()
-                    };
-                    if clicked {
-                        picked_idx = Some(idx);
-                    }
+                    ui.key(name.as_str(), |ui| {
+                        let active = idx == state.selected;
+                        let btn = ui.button(name).small();
+                        let clicked = if active {
+                            btn.primary().clicked()
+                        } else {
+                            btn.outline().clicked()
+                        };
+                        if clicked {
+                            picked_idx = Some(idx);
+                        }
+                    });
                 }
             });
         }
 
         if !state.loaded.is_empty() {
+            let mut save_plugin_cfg = false;
             ui.card().w_fill().p(14).gap(10).children(|ui| {
                 ui.heading(format!("{} · 全局选项（global_options）", state.loaded));
                 draw_field_list(ui, "global", &state.fields_g, &mut state.form_g);
@@ -282,19 +285,14 @@ pub fn draw_plugins_page(
 
                 ui.separator();
                 ui.row().w_fill().gap(8).children(|ui| {
-                    if ui.button("保存配置").outline().clicked() {
-                        let name = state.loaded.clone();
-                        let g = state.form_g.clone();
-                        let l = state.form_l.clone();
-                        match settings::update(|st| {
-                            let po = st.plugins.entry(name.clone()).or_default();
-                            po.global = g;
-                            po.local = l;
-                            Ok(())
-                        }) {
-                            Ok(()) => *page_status = format!("✅ 已保存 {name} 的配置"),
-                            Err(e) => *page_status = format!("❌ {e}"),
-                        }
+                    if ui
+                        .button("保存配置")
+                        .icon(IconName::Save)
+                        .outline()
+                        .tooltip(crate::shortcut_label("S"))
+                        .clicked()
+                    {
+                        save_plugin_cfg = true;
                     }
 
                     if ui.button("切换为此插件引擎").primary().clicked() {
@@ -350,6 +348,24 @@ pub fn draw_plugins_page(
                     }
                 });
             });
+
+            if save_plugin_cfg || ui.shortcut_pressed(cpui::Shortcut::command('s')) {
+                let name = state.loaded.clone();
+                let g = state.form_g.clone();
+                let l = state.form_l.clone();
+                match settings::update(|st| {
+                    let po = st.plugins.entry(name.clone()).or_default();
+                    po.global = g;
+                    po.local = l;
+                    Ok(())
+                }) {
+                    Ok(()) => {
+                        *page_status = format!("✅ 已保存 {name} 的配置");
+                        ui.toast(format!("已保存 {name} 的配置")).success();
+                    }
+                    Err(e) => *page_status = format!("❌ {e}"),
+                }
+            }
         }
     });
 

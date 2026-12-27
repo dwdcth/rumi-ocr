@@ -222,6 +222,34 @@ struct SettingsForm {
     tr_mirror_github: String,
 }
 
+const MAIN_IMAGE_EXTS: [&str; 7] = ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToastKind {
+    Success,
+    Warning,
+    Danger,
+    Info,
+}
+
+/// 点击预览图坐标命中最小面积识别框（1-based 行号，与 `self.locate` 一致）。
+fn hit_line_box(lines: &[UiLine], px: f32, py: f32) -> Option<(usize, [f32; 4])> {
+    lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| {
+            let b = line.box_px?;
+            if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
+                let area = (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0);
+                Some((area, idx + 1, b))
+            } else {
+                None
+            }
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, no, b)| (no, b))
+}
+
 impl SettingsForm {
     fn from_settings() -> Self {
         let s = settings::get();
@@ -259,6 +287,38 @@ impl SettingsForm {
             tr_mirror_hf: tr.mirror_hf,
             tr_mirror_github: tr.mirror_github,
         }
+    }
+
+    /// 检测表单中是否存在尚未写入磁盘的更改（即时保存项同步更新 settings，故天然排除）。
+    fn is_dirty(&self) -> bool {
+        let s = settings::get();
+        let tr = s.translate;
+        let rules = settings::parse_ignore_textarea(&self.ignore_text);
+        self.hotkey.trim() != s.hotkey.trim()
+            || self.port.trim() != s.http_port.to_string()
+            || self.lang != s.lang
+            || self.theme != s.theme
+            || self.picker_mode != s.picker_mode
+            || (self.close_action == "tray") != s.close_to_tray
+            || self.notify != s.notify
+            || self.sound != s.sound
+            || self.hide_on_capture != s.hide_on_capture
+            || rules != s.ignore_rules
+            || self.tr_engine != tr.engine
+            || self.tr_compute != tr.compute
+            || self.tr_polish != tr.polish
+            || self.tr_auto_ocr != tr.auto_ocr
+            || self.tr_doc_layout != tr.doc_layout
+            || self.tr_deepl_key != tr.deepl_api_key
+            || self.tr_deepl_pro != tr.deepl_pro
+            || self.tr_deeplx_url != tr.deeplx_url
+            || self.tr_openai_base != tr.openai_base_url
+            || self.tr_openai_key != tr.openai_api_key
+            || self.tr_openai_model != tr.openai_model
+            || self.tr_glossary != tr.glossary
+            || self.tr_mirror_argos != tr.mirror_argos
+            || self.tr_mirror_hf != tr.mirror_hf
+            || self.tr_mirror_github != tr.mirror_github
     }
 }
 
@@ -335,25 +395,33 @@ struct RumiApp {
     drag_cur: (f32, f32),
     edit_regions: bool,
     ignore_regions: Vec<[f32; 4]>,
+    show_all_boxes: bool,
     layout_sel: String,
     formula_sel: bool,
     raw: Option<(Vec<rumi_ocr::OcrLine>, ProcKind)>,
     lines: Vec<UiLine>,
     texts: Vec<String>,
+    result_filter: String,
     locate: Option<(usize, [f32; 4])>,
     history: Vec<HistoryItem>,
     hist_missing: BTreeSet<u64>,
+    hist_expanded: bool,
+    hist_filter: String,
     copied_tag: String,
 
     // ── 子视图 / 弹窗状态 ──
     picker_state: picker::PickerState,
     win_picker: picker::WindowPickerState,
     perm_wait: ScreenPermWaitState,
+    shortcuts_help_open: bool,
+    need_open_shortcuts_dialog: bool,
+    pending_toasts: Vec<(String, ToastKind)>,
     batch: batch::BatchState,
     translate: translate_ui::TranslateState,
     plugins: plugins_ui::PluginsState,
     form: SettingsForm,
     page_status: String,
+    settings_status: String,
 }
 
 impl RumiApp {
@@ -423,25 +491,56 @@ impl RumiApp {
             drag_cur: (0.0, 0.0),
             edit_regions: false,
             ignore_regions: s.ignore_regions.clone(),
+            show_all_boxes: true,
             layout_sel: s.layout.clone(),
             formula_sel: s.formula_mode,
             raw: None,
             lines: Vec::new(),
             texts: Vec::new(),
+            result_filter: String::new(),
             locate: None,
             history: Vec::new(),
             hist_missing: BTreeSet::new(),
+            hist_expanded: true,
+            hist_filter: String::new(),
             copied_tag: String::new(),
 
             picker_state: picker::PickerState::default(),
             win_picker: picker::WindowPickerState::default(),
             perm_wait: ScreenPermWaitState::default(),
+            shortcuts_help_open: false,
+            need_open_shortcuts_dialog: false,
+            pending_toasts: Vec::new(),
             batch: batch::BatchState::default(),
             translate: translate_ui::TranslateState::from_settings(&s.translate),
             plugins: plugins_ui::PluginsState::new(),
             form: SettingsForm::from_settings(),
             page_status: "选择插件自动读取其配置 schema；可保存 options、切换引擎".to_string(),
+            settings_status: String::new(),
         }
+    }
+
+    fn push_toast(&mut self, msg: impl Into<String>, kind: ToastKind) {
+        self.pending_toasts.push((msg.into(), kind));
+    }
+
+    fn clear_current_result(&mut self) {
+        self.shot_frame = None;
+        self.shot_frame_gen = self.shot_frame_gen.wrapping_add(1);
+        self.preview_scaled = None;
+        self.preview_fallback = None;
+        self.drag_start = None;
+        self.edit_regions = false;
+        self.raw = None;
+        self.lines.clear();
+        self.texts.clear();
+        self.result_filter.clear();
+        self.locate = None;
+        self.copied_tag.clear();
+        self.status = i18n::ts(&self.lang, i18n::k::STATUS_READY).to_string();
+        self.bump_preview();
+        let msg = i18n::ts(&self.lang, i18n::k::TOAST_CLEARED).to_string();
+        self.push_toast(msg, ToastKind::Info);
     }
 
     fn main_window_options(&self) -> Options {
@@ -485,6 +584,15 @@ impl RumiApp {
     }
 
     fn draw_app_shell(&mut self, ui: &mut Ui<'_>, div_border: Color) {
+        let drop_hint_key = match self.tab {
+            TAB_MAIN => Some(i18n::k::DROP_HINT_MAIN),
+            TAB_BATCH => Some(i18n::k::DROP_HINT_BATCH),
+            TAB_TRANSLATE => Some(i18n::k::DROP_HINT_TRANSLATE),
+            _ => None,
+        };
+        let hovering_files = ui.files_hovering() && drop_hint_key.is_some();
+        let accent = ui.theme().accent;
+
         ui.row().fill().children(|ui| {
             self.draw_sidebar(ui);
             ui.column()
@@ -493,6 +601,22 @@ impl RumiApp {
                 .bg(div_border)
                 .children(|_| {});
             ui.column().fill().children(|ui| {
+                if hovering_files {
+                    if let Some(key) = drop_hint_key {
+                        let msg = i18n::ts(&self.lang, key);
+                        ui.row()
+                            .w_fill()
+                            .px(16)
+                            .py(8)
+                            .gap(8)
+                            .items_center()
+                            .bg(accent.alpha(0.12))
+                            .children(|ui| {
+                                ui.icon(IconName::UploadLine).size(16).text_color(accent);
+                                ui.text(msg).text_sm().font_semibold().text_color(accent);
+                            });
+                    }
+                }
                 ui.scroll().fill().children(|ui| {
                     ui.column().w_fill().p(16).gap(12).children(|ui| match self.tab {
                         TAB_MAIN => self.draw_main_tab(ui),
@@ -539,6 +663,105 @@ impl RumiApp {
             });
         });
         self.draw_screen_perm_dialog(ui);
+        self.draw_shortcuts_dialog(ui);
+    }
+
+    fn draw_shortcuts_dialog(&mut self, ui: &mut Ui<'_>) {
+        if self.need_open_shortcuts_dialog {
+            self.need_open_shortcuts_dialog = false;
+            ui.open_dialog("shortcuts-help");
+        }
+        if !self.shortcuts_help_open {
+            return;
+        }
+        let lang = self.lang.clone();
+        let t = |k: &'static str| i18n::ts(&lang, k);
+        let hk = self.hotkey_hint.clone();
+        let close_lbl = if cfg!(target_os = "macos") {
+            "⌘W"
+        } else {
+            "Alt+F4"
+        };
+        let mut close_clicked = false;
+        let render_row = |ui: &mut Ui<'_>, keys: &str, desc: &str| {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.text(desc).text_sm().truncate();
+                ui.spacer();
+                ui.badge(keys);
+            });
+        };
+
+        ui.dialog("shortcuts-help")
+            .title(t(i18n::k::HELP_TITLE))
+            .children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.row().w_fill().gap(16).children(|ui| {
+                        // 左栏：全局 + 批量/翻译 + 设置
+                        ui.column().w(228).gap(6).children(|ui| {
+                            ui.text(t(i18n::k::HELP_SEC_GLOBAL))
+                                .text_sm()
+                                .font_semibold()
+                                .muted();
+                            render_row(ui, &hk, t(i18n::k::HELP_HK_CAPTURE));
+                            render_row(
+                                ui,
+                                &format!("{} / ,", shortcut_label("1..5")),
+                                t(i18n::k::HELP_HK_TABS),
+                            );
+                            render_row(ui, &shortcut_label("/"), t(i18n::k::HELP_HK_SHORTCUTS));
+                            render_row(ui, close_lbl, t(i18n::k::HELP_HK_CLOSE));
+                            if cfg!(target_os = "macos") {
+                                render_row(ui, "⌘M", t(i18n::k::HELP_HK_MINIMIZE));
+                            }
+                            render_row(ui, &shortcut_label("Q"), t(i18n::k::HELP_HK_QUIT));
+
+                            ui.separator();
+                            ui.text(t(i18n::k::HELP_SEC_BATCH_TR))
+                                .text_sm()
+                                .font_semibold()
+                                .muted();
+                            render_row(ui, enter_shortcut_label(), t(i18n::k::HELP_HK_RUN_ACTION));
+                            render_row(ui, &shift_shortcut_label("C"), t(i18n::k::HELP_HK_COPY_TR));
+
+                            ui.separator();
+                            ui.text(t(i18n::k::HELP_SEC_SETTINGS))
+                                .text_sm()
+                                .font_semibold()
+                                .muted();
+                            render_row(ui, &shortcut_label("S"), t(i18n::k::HELP_HK_SAVE));
+                        });
+
+                        // 右栏：识别页
+                        ui.column().w(228).gap(6).children(|ui| {
+                            ui.text(t(i18n::k::HELP_SEC_MAIN))
+                                .text_sm()
+                                .font_semibold()
+                                .muted();
+                            render_row(ui, &shift_shortcut_label("S"), t(i18n::k::HELP_HK_REGION));
+                            render_row(ui, &shift_shortcut_label("F"), t(i18n::k::HELP_HK_FULL));
+                            render_row(ui, &shortcut_label("V"), t(i18n::k::HELP_HK_PASTE));
+                            render_row(ui, &shortcut_label("O"), t(i18n::k::HELP_HK_OPEN));
+                            render_row(ui, &shortcut_label("R"), t(i18n::k::HELP_HK_RERUN));
+                            render_row(ui, &shift_shortcut_label("I"), t(i18n::k::HELP_HK_IGNORE));
+                            render_row(ui, &shift_shortcut_label("C"), t(i18n::k::HELP_HK_COPY_ALL));
+                            render_row(ui, &shift_shortcut_label("T"), t(i18n::k::HELP_HK_SEND_TR));
+                            render_row(ui, "Esc", t(i18n::k::HELP_HK_ESC));
+                        });
+                    });
+
+                    ui.separator();
+                    ui.row().w_fill().justify_end().children(|ui| {
+                        if ui.button(t(i18n::k::HELP_CLOSE)).primary().small().clicked() {
+                            close_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if ui.dialog_dismissed("shortcuts-help") || close_clicked {
+            self.shortcuts_help_open = false;
+            ui.close_dialog("shortcuts-help");
+        }
     }
 
     fn set_preview_frame(&mut self, frame: Option<Frame>) {
@@ -916,6 +1139,8 @@ impl RumiApp {
                 self.hotkey_capture_pending = false;
                 self.engine_st = EngineState::Ready;
                 self.locate = None;
+                self.copied_tag.clear();
+                self.result_filter.clear();
                 let count = lines.len();
                 self.raw = Some((raw, kind));
                 self.texts = lines.iter().map(|l| l.text.clone()).collect();
@@ -983,7 +1208,11 @@ impl RumiApp {
                 }
             },
             AppMsg::AreaCropDone(res) => match res {
-                Ok(()) => self.copied_tag = "crop".into(),
+                Ok(()) => {
+                    self.copied_tag = "crop".into();
+                    let msg = i18n::ts(&self.lang, i18n::k::SEL_COPIED).to_string();
+                    self.push_toast(msg, ToastKind::Success);
+                }
                 Err(e) => self.status = format!("{}{e}", i18n::tt(i18n::k::ERR_MARK)),
             },
             AppMsg::WindowsListed(res) => match res {
@@ -998,7 +1227,7 @@ impl RumiApp {
                 }
             },
             AppMsg::BatchFolderCollected { files, truncated } => {
-                self.batch.files.extend(files);
+                batch::extend_unique_paths(&mut self.batch.files, files);
                 self.batch.status = if truncated {
                     i18n::filln(
                         i18n::tt(i18n::k::BATCH_FOLDER_TRUNCATED),
@@ -1055,10 +1284,10 @@ impl RumiApp {
             },
             AppMsg::WorkerLangRespawned { lang, result } => match result {
                 Ok(()) => {
-                    self.page_status = i18n::fill(i18n::tt(i18n::k::SET_WORKER_OK), lang);
+                    self.settings_status = i18n::fill(i18n::tt(i18n::k::SET_WORKER_OK), lang);
                 }
                 Err(e) => {
-                    self.page_status = i18n::fill(i18n::tt(i18n::k::SET_WORKER_FAIL), e);
+                    self.settings_status = i18n::fill(i18n::tt(i18n::k::SET_WORKER_FAIL), e);
                 }
             },
             AppMsg::TranslateDone {
@@ -1113,9 +1342,14 @@ impl RumiApp {
     fn copy_all_results(&mut self, join_sep: &str) {
         let joined = self.texts.join(join_sep);
         match copy_text(&joined) {
-            Ok(()) => self.copied_tag = "all".into(),
+            Ok(()) => {
+                self.copied_tag = "all".into();
+                let msg = i18n::ts(&self.lang, i18n::k::TOAST_COPIED).to_string();
+                self.push_toast(msg, ToastKind::Success);
+            }
             Err(e) => {
                 self.status = format!("{}{e}", i18n::tt(i18n::k::ERR_MARK));
+                self.push_toast(self.status.clone(), ToastKind::Danger);
             }
         }
     }
@@ -1143,32 +1377,155 @@ impl RumiApp {
         let lang = self.lang.clone();
         let t = |k: &'static str| i18n::ts(&lang, k);
         let prev_tab = self.tab;
+        let is_light = self.theme == "light";
+        let main_count = self.texts.len();
+        let batch_count = self.batch.files.len();
+        let tr_running = self.translate.running;
+        let hk_paused = self.hotkey_paused;
+
         ui.column()
-            .w(164)
+            .w(176)
             .h_fill()
             .p(10)
             .gap(4)
             .bg_muted()
             .children(|ui| {
-                ui.row().w_fill().px(6).py(8).gap(8).children(|ui| {
-                    ui.badge("识").primary();
-                    ui.heading("Rumi OCR");
+                ui.row().w_fill().px(6).py(8).gap(8).items_center().children(|ui| {
+                    ui.image(&icon::tray_bitmap()).size(26, 26);
+                    ui.text("Rumi OCR").text_size(16).font_bold();
                 });
-                ui.sidebar_item(&mut self.tab, TAB_MAIN, t(i18n::k::NAV_RECOGNIZE))
-                    .icon(IconName::Camera)
-                    .tooltip(shortcut_label("1"));
-                ui.sidebar_item(&mut self.tab, TAB_BATCH, t(i18n::k::NAV_BATCH))
-                    .icon(IconName::Layers)
-                    .tooltip(shortcut_label("2"));
-                ui.sidebar_item(&mut self.tab, TAB_TRANSLATE, t(translate_ui::tr::NAV))
-                    .icon(IconName::Globe)
-                    .tooltip(shortcut_label("3"));
+                ui.separator();
+
+                let mut item_main = ui
+                    .sidebar_item(&mut self.tab, TAB_MAIN, t(i18n::k::NAV_RECOGNIZE))
+                    .icon(IconName::Camera);
+                if main_count > 0 {
+                    item_main = item_main.badge(main_count);
+                }
+                let _ = item_main.tooltip(shortcut_label("1"));
+
+                let mut item_batch = ui
+                    .sidebar_item(&mut self.tab, TAB_BATCH, t(i18n::k::NAV_BATCH))
+                    .icon(IconName::Layers);
+                if batch_count > 0 {
+                    item_batch = item_batch.badge(batch_count);
+                }
+                let _ = item_batch.tooltip(shortcut_label("2"));
+
+                let mut item_tr = ui
+                    .sidebar_item(&mut self.tab, TAB_TRANSLATE, t(translate_ui::tr::NAV))
+                    .icon(IconName::Globe);
+                if tr_running {
+                    item_tr = item_tr.badge("…");
+                }
+                let _ = item_tr.tooltip(shortcut_label("3"));
+
                 ui.sidebar_item(&mut self.tab, TAB_PLUGINS, t(i18n::k::NAV_PLUGINS))
                     .icon(IconName::Package)
                     .tooltip(shortcut_label("4"));
                 ui.sidebar_item(&mut self.tab, TAB_SETTINGS, t(i18n::k::NAV_SETTINGS))
                     .icon(IconName::Settings)
                     .tooltip(format!("{} / {}", shortcut_label("5"), shortcut_label(",")));
+
+                ui.spacer();
+                ui.separator();
+                ui.row()
+                    .w_fill()
+                    .px(4)
+                    .pt(4)
+                    .gap(4)
+                    .items_center()
+                    .justify_between()
+                    .children(|ui| {
+                        let theme_icon = if is_light {
+                            IconName::Moon
+                        } else {
+                            IconName::Sun
+                        };
+                        let theme_tip = if is_light {
+                            t(i18n::k::SIDEBAR_THEME_DARK)
+                        } else {
+                            t(i18n::k::SIDEBAR_THEME_LIGHT)
+                        };
+                        if ui
+                            .button(theme_tip)
+                            .icon(theme_icon)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .tooltip(theme_tip)
+                            .clicked()
+                        {
+                            let next = if is_light { "dark" } else { "light" };
+                            let _ = settings::update(|s| {
+                                s.theme = next.to_string();
+                                Ok(())
+                            });
+                            self.theme = next.to_string();
+                            self.form.theme = next.to_string();
+                            ui.set_appearance(appearance_from_theme(next));
+                            let toast_msg = if next == "light" {
+                                t(i18n::k::TOAST_THEME_LIGHT)
+                            } else {
+                                t(i18n::k::TOAST_THEME_DARK)
+                            };
+                            self.push_toast(toast_msg, ToastKind::Info);
+                        }
+
+                        let hk_tip = if hk_paused {
+                            t(i18n::k::SIDEBAR_HOTKEY_RESUME)
+                        } else {
+                            t(i18n::k::SIDEBAR_HOTKEY_PAUSE)
+                        };
+                        let hk_btn = ui
+                            .button(hk_tip)
+                            .icon(if hk_paused {
+                                IconName::Play
+                            } else {
+                                IconName::Pause
+                            })
+                            .icon_only()
+                            .small()
+                            .tooltip(hk_tip);
+                        let hk_clicked = if hk_paused {
+                            hk_btn.outline().clicked()
+                        } else {
+                            hk_btn.ghost().clicked()
+                        };
+                        if hk_clicked {
+                            let new_paused = !hk_paused;
+                            let _ = settings::update(|s| {
+                                s.hotkey_paused = new_paused;
+                                Ok(())
+                            });
+                            self.hotkey_paused = new_paused;
+                            self.refresh_tray();
+                            let toast_msg = if new_paused {
+                                (t(i18n::k::TOAST_HOTKEY_PAUSED), ToastKind::Warning)
+                            } else {
+                                (t(i18n::k::TOAST_HOTKEY_RESUMED), ToastKind::Success)
+                            };
+                            self.push_toast(toast_msg.0, toast_msg.1);
+                        }
+
+                        let help_tip = format!(
+                            "{} ({})",
+                            t(i18n::k::SIDEBAR_SHORTCUTS),
+                            shortcut_label("/")
+                        );
+                        if ui
+                            .button(t(i18n::k::SIDEBAR_SHORTCUTS))
+                            .icon(IconName::Keyboard)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .tooltip(help_tip)
+                            .clicked()
+                        {
+                            self.shortcuts_help_open = true;
+                            self.need_open_shortcuts_dialog = true;
+                        }
+                    });
             });
         if self.tab == TAB_TRANSLATE && prev_tab != TAB_TRANSLATE {
             if let Some(bus) = &self.bus {
@@ -1184,42 +1541,32 @@ impl RumiApp {
     }
 
     fn draw_main_tab(&mut self, ui: &mut Ui<'_>) {
-        // 识别页快捷键：Esc 逐层退出，Cmd/Ctrl+V 粘贴识别，Cmd/Ctrl+Shift+S/F/I/C/T 常用动作
-        if ui.key_pressed(Key::Escape) {
-            if self.drag_start.is_some() {
-                self.drag_start = None;
-                self.esc_consumed = true;
-                self.bump_preview();
-            } else if !self.win_picker.open && self.edit_regions {
-                self.edit_regions = false;
-                self.esc_consumed = true;
-                self.bump_preview();
-            } else if !self.win_picker.open && self.locate.is_some() {
-                self.locate = None;
-                self.esc_consumed = true;
-                self.bump_preview();
+        // 无条件消费文件对话框结果（打开本地图片 / 导出 TXT）
+        if let Some(paths) = ui.file_dialog_result("main-open-image") {
+            if let Some(path) = paths.first().cloned() {
+                if !self.busy {
+                    if let Some(bus) = self.bus.clone() {
+                        self.busy = true;
+                        ocr_flow::spawn_file_ocr(bus, path);
+                    }
+                }
             }
         }
-        if !self.busy && ui.shortcut_pressed(Shortcut::command('v')) {
-            self.start_paste_ocr();
-        }
-        if !self.busy && !self.win_picker.open && !self.perm_wait.open {
-            if ui.shortcut_pressed(Shortcut::command('s').shift()) {
-                self.start_capture(Kind::Region);
-            } else if ui.shortcut_pressed(Shortcut::command('f').shift()) {
-                self.start_capture(Kind::Full);
-            } else if ui.shortcut_pressed(Shortcut::command('i').shift()) {
-                self.edit_regions = !self.edit_regions;
-                self.drag_start = None;
-                self.bump_preview();
-            } else if !self.texts.is_empty() && ui.shortcut_pressed(Shortcut::command('c').shift())
-            {
-                let sep = self.results_join_sep();
-                self.copy_all_results(sep);
-            } else if !self.texts.is_empty() && ui.shortcut_pressed(Shortcut::command('t').shift())
-            {
-                let sep = self.results_join_sep();
-                self.send_results_to_translate(sep);
+        if let Some(paths) = ui.file_dialog_result("main-export-txt") {
+            if let Some(path) = paths.first() {
+                let joined = self.texts.join(self.results_join_sep());
+                match std::fs::write(path, joined) {
+                    Ok(()) => {
+                        let msg = i18n::fill(i18n::ts(&self.lang, i18n::k::TOAST_EXPORTED), path.display());
+                        self.status = format!("✅ {msg}");
+                        self.push_toast(msg, ToastKind::Success);
+                    }
+                    Err(e) => {
+                        let msg = format!("{}{e}", i18n::tt(i18n::k::ERR_MARK));
+                        self.status = msg.clone();
+                        self.push_toast(msg, ToastKind::Danger);
+                    }
+                }
             }
         }
 
@@ -1238,6 +1585,16 @@ impl RumiApp {
         let t = |k: &'static str| i18n::ts(&lang, k);
         let engine_label = self.engine_st.label();
         let busy_flag = self.busy;
+        let has_frame = self.shot_frame.is_some();
+        let preview_w = (ui.window_size().0 * 0.36).clamp(300.0, 440.0);
+        let mut trigger_open_image = false;
+        let mut trigger_rerun = false;
+        let mut trigger_clear = false;
+        let mut trigger_export_txt = false;
+        let mut trigger_copy_all = false;
+        let mut trigger_send_tr = false;
+        let mut row_copy: Option<(usize, String)> = None;
+        let mut row_locate: Option<(usize, [f32; 4], bool)> = None;
 
         let win_btn: Option<bool> = self.caps.and_then(|c| {
             if c.active_window {
@@ -1270,7 +1627,7 @@ impl RumiApp {
 
         ui.column().w_fill().gap(12).children(|ui| {
             // 页头 + 引擎状态
-            ui.row().w_fill().gap(10).children(|ui| {
+            ui.row().w_fill().gap(10).items_center().children(|ui| {
                 ui.title(t(i18n::k::PAGE_RECOGNIZE));
                 let badge_text = format!(
                     "{} · {engine_label}",
@@ -1302,7 +1659,7 @@ impl RumiApp {
                 }
             });
 
-            // 捕获/粘贴/忽略/排版/公式工具栏
+            // 捕获/粘贴/打开/重识/忽略/排版/公式工具栏
             ui.flow().w_fill().gap(8).children(|ui| {
                 let lbl_full = if busy_flag {
                     t(i18n::k::BTN_RECOGNIZING)
@@ -1328,6 +1685,7 @@ impl RumiApp {
                     .button(lbl_region)
                     .icon(IconName::Crop)
                     .primary()
+                    .loading(busy_flag)
                     .disabled(busy_flag)
                     .tooltip(shift_shortcut_label("S"))
                     .clicked()
@@ -1360,16 +1718,41 @@ impl RumiApp {
                     self.start_paste_ocr();
                 }
 
+                if ui
+                    .button(t(i18n::k::BTN_OPEN_IMAGE))
+                    .icon(IconName::Image)
+                    .outline()
+                    .disabled(busy_flag)
+                    .tooltip(shortcut_label("O"))
+                    .clicked()
+                {
+                    trigger_open_image = true;
+                }
+
+                if has_frame
+                    && ui
+                        .button(t(i18n::k::BTN_RERUN_OCR))
+                        .icon(IconName::Refresh)
+                        .small()
+                        .outline()
+                        .disabled(busy_flag)
+                        .tooltip(shortcut_label("R"))
+                        .clicked()
+                {
+                    trigger_rerun = true;
+                }
+
                 let ig_label = if self.edit_regions {
-                    "忽略区域 ✓"
+                    t(i18n::k::BTN_IGNORE_REGIONS_ON)
                 } else {
-                    "忽略区域"
+                    t(i18n::k::BTN_IGNORE_REGIONS)
                 };
                 let ig_btn = ui
                     .button(ig_label)
                     .small()
                     .tooltip(format!(
-                        "拖选要忽略的区域，识别前把框内像素置白（持久化，粘贴图同样生效） ({})",
+                        "{} ({})",
+                        t(i18n::k::BTN_IGNORE_REGIONS_TIP),
                         shift_shortcut_label("I")
                     ));
                 let ig_clicked = if self.edit_regions {
@@ -1380,6 +1763,25 @@ impl RumiApp {
                 if ig_clicked {
                     self.edit_regions = !self.edit_regions;
                     self.drag_start = None;
+                    self.bump_preview();
+                }
+
+                if self.edit_regions
+                    && !self.ignore_regions.is_empty()
+                    && ui
+                        .button(t(i18n::k::BTN_IGNORE_CLEAR))
+                        .icon(IconName::Trash)
+                        .small()
+                        .danger()
+                        .clicked()
+                {
+                    self.ignore_regions.clear();
+                    let _ = settings::update(|s| {
+                        s.ignore_regions.clear();
+                        Ok(())
+                    });
+                    self.status = t(i18n::k::IGNORE_CLEARED).to_string();
+                    self.push_toast(t(i18n::k::IGNORE_CLEARED), ToastKind::Info);
                     self.bump_preview();
                 }
 
@@ -1422,14 +1824,62 @@ impl RumiApp {
                 }
             });
 
-            // 状态行
-            draw_page_status_line(ui, &self.status);
+            // 状态行（忙碌时带小型 spinner）
+            if busy_flag {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.spinner();
+                    draw_page_status_line(ui, &self.status);
+                });
+            } else {
+                draw_page_status_line(ui, &self.status);
+            }
 
             // 主工作区：左预览 + 右结果；无图时显示空态
-            if self.shot_frame.is_some() {
+            if let Some(frame_meta) = self.shot_frame.as_ref().map(|f| (f.width, f.height)) {
                 ui.row().w_fill().gap(14).children(|ui| {
                     // 左栏：RGBA 预览画布 + 忽略/定位覆盖层
-                    ui.card().w(380).p(10).gap(8).children(|ui| {
+                    ui.card().w(preview_w).p(10).gap(8).children(|ui| {
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.badge(format!("{}×{}", frame_meta.0, frame_meta.1));
+                            ui.spacer();
+                            let box_tip = if self.show_all_boxes {
+                                t(i18n::k::PREVIEW_HIDE_BOXES)
+                            } else {
+                                t(i18n::k::PREVIEW_SHOW_BOXES)
+                            };
+                            let box_btn = ui
+                                .button(box_tip)
+                                .icon(if self.show_all_boxes {
+                                    IconName::Eye
+                                } else {
+                                    IconName::EyeOff
+                                })
+                                .icon_only()
+                                .small()
+                                .tooltip(box_tip);
+                            let box_clicked = if self.show_all_boxes {
+                                box_btn.outline().clicked()
+                            } else {
+                                box_btn.ghost().clicked()
+                            };
+                            if box_clicked {
+                                self.show_all_boxes = !self.show_all_boxes;
+                                self.bump_preview();
+                            }
+                            if ui
+                                .button(t(i18n::k::BTN_CLEAR))
+                                .icon(IconName::Eraser)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .disabled(busy_flag)
+                                .tooltip(t(i18n::k::BTN_CLEAR))
+                                .clicked()
+                            {
+                                trigger_clear = true;
+                            }
+                        });
+
                         let resp = ui
                             .custom_area(TAG_PREVIEW, Sizing::FILL, 380)
                             .revision(self.preview_rev)
@@ -1439,18 +1889,18 @@ impl RumiApp {
                         self.handle_preview_pointer(ui, &resp);
 
                         let hint = if self.edit_regions {
-                            "忽略区域编辑中：拖选添加红色忽略框，点击框角 ✕ 删除；完成后关闭开关"
+                            t(i18n::k::IGNORE_EDIT_HINT)
                         } else if self.copied_tag == "crop" {
                             t(i18n::k::SEL_COPIED)
                         } else if self.last_img_rect.w < 1.0 {
                             t(i18n::k::SEL_UNAVAILABLE)
                         } else {
-                            t(i18n::k::SEL_HINT)
+                            t(i18n::k::PREVIEW_CLICK_TIP)
                         };
                         ui.text(hint).text_sm().muted();
                     });
 
-                    // 右栏：识别结果列表（逐行可编辑、定位高亮、复制）
+                    // 右栏：识别结果列表（逐行可编辑、搜索筛选、双向定位高亮、复制、导出）
                     ui.card().w_fill().p(12).gap(8).children(|ui| {
                         let count_badge = if self.layout_sel == "multi_col" {
                             if self.lang.starts_with("en") {
@@ -1463,17 +1913,24 @@ impl RumiApp {
                         } else {
                             format!("{} 行", self.texts.len())
                         };
-                        let join_sep = if self.layout_sel == "multi_col" {
-                            "\n\n"
-                        } else {
-                            "\n"
-                        };
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.heading(t(i18n::k::MAIN_RESULTS_HEAD));
                             ui.badge(count_badge);
                             ui.spacer();
                             if self.copied_tag == "all" {
                                 ui.badge(t(i18n::k::BTN_COPIED)).success();
+                            }
+                            if ui
+                                .button(t(i18n::k::BTN_EXPORT_TXT))
+                                .icon(IconName::Download)
+                                .icon_only()
+                                .small()
+                                .outline()
+                                .disabled(busy_flag || self.texts.is_empty())
+                                .tooltip(t(i18n::k::BTN_EXPORT_TXT))
+                                .clicked()
+                            {
+                                trigger_export_txt = true;
                             }
                             if ui
                                 .button(t(translate_ui::tr::OCR_BUTTON))
@@ -1484,7 +1941,7 @@ impl RumiApp {
                                 .tooltip(shift_shortcut_label("T"))
                                 .clicked()
                             {
-                                self.send_results_to_translate(join_sep);
+                                trigger_send_tr = true;
                             }
                             if ui
                                 .button(t(i18n::k::BTN_COPY_ALL))
@@ -1495,7 +1952,7 @@ impl RumiApp {
                                 .tooltip(shift_shortcut_label("C"))
                                 .clicked()
                             {
-                                self.copy_all_results(join_sep);
+                                trigger_copy_all = true;
                             }
                         });
                         ui.separator();
@@ -1503,78 +1960,153 @@ impl RumiApp {
                         if self.texts.is_empty() {
                             ui.text(t(i18n::k::MAIN_NO_TEXT)).muted();
                         } else {
-                            let row_count = self.texts.len();
-                            for idx in 0..row_count {
-                                let no = idx + 1;
-                                let score = self
-                                    .lines
-                                    .get(idx)
-                                    .map(|l| l.score.clone())
-                                    .unwrap_or_default();
-                                let box_px = self.lines.get(idx).and_then(|l| l.box_px);
-                                let is_located =
-                                    matches!(self.locate, Some((n, _)) if n == no);
-                                ui.key(("ocr-row", no), |ui| {
-                                    ui.row().w_fill().gap(6).children(|ui| {
-                                        let no_btn = ui.button(format!("{no}")).small();
-                                        let no_clicked = if is_located {
-                                            no_btn
-                                                .primary()
-                                                .tooltip(t(i18n::k::LOCATE_TIP))
-                                                .clicked()
-                                        } else if box_px.is_some() {
-                                            no_btn
-                                                .outline()
-                                                .tooltip(t(i18n::k::LOCATE_TIP))
-                                                .clicked()
-                                        } else {
-                                            no_btn.ghost().disabled(true).clicked()
-                                        };
-                                        if no_clicked {
-                                            if let Some(b) = box_px {
-                                                self.locate = if is_located {
-                                                    None
-                                                } else {
-                                                    Some((no, b))
-                                                };
-                                                self.bump_preview();
-                                            }
-                                        }
-                                        if let Some(text_ref) = self.texts.get_mut(idx) {
-                                            let rows = text_ref.lines().count().clamp(1, 10) as u32;
-                                            ui.textarea(text_ref).multiline(rows).w_fill();
-                                        }
-                                        if !score.is_empty() {
-                                            ui.text(score).text_sm().muted();
-                                        }
-                                        let row_tag = format!("row-{no}");
-                                        if ui
-                                            .button("复制")
-                                            .icon(IconName::Copy)
-                                            .icon_only()
-                                            .small()
-                                            .outline()
-                                            .tooltip(t(i18n::k::COPY_ROW_TIP))
-                                            .clicked()
-                                        {
-                                            if let Some(txt) = self.texts.get(idx) {
-                                                match copy_text(txt) {
-                                                    Ok(()) => self.copied_tag = row_tag.clone(),
-                                                    Err(e) => {
-                                                        self.status = i18n::fill(
-                                                            i18n::tt(i18n::k::COPY_FAIL),
-                                                            e,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        if self.copied_tag == row_tag {
-                                            ui.badge(t(i18n::k::BTN_COPIED)).success();
-                                        }
-                                    });
+                            if self.texts.len() >= 4 {
+                                let needle_preview = self.result_filter.trim().to_lowercase();
+                                let matched_n = if needle_preview.is_empty() {
+                                    self.texts.len()
+                                } else {
+                                    self.texts
+                                        .iter()
+                                        .filter(|s| s.to_lowercase().contains(&needle_preview))
+                                        .count()
+                                };
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.text_input(&mut self.result_filter)
+                                        .icon(IconName::Search)
+                                        .placeholder(t(i18n::k::RESULTS_SEARCH_PH))
+                                        .clearable()
+                                        .small()
+                                        .w_fill();
+                                    if !needle_preview.is_empty() {
+                                        ui.badge(i18n::filln(
+                                            t(i18n::k::RESULTS_MATCH_COUNT),
+                                            &[&matched_n, &self.texts.len()],
+                                        ));
+                                    }
                                 });
                             }
+
+                            let needle = self.result_filter.trim().to_lowercase();
+                            let visible_indices: Vec<usize> = (0..self.texts.len())
+                                .filter(|&idx| {
+                                    needle.is_empty()
+                                        || self
+                                            .texts
+                                            .get(idx)
+                                            .is_some_and(|s| s.to_lowercase().contains(&needle))
+                                })
+                                .collect();
+
+                            if visible_indices.is_empty() {
+                                ui.text(t(i18n::k::RESULTS_NO_MATCH)).text_sm().muted();
+                            } else {
+                                let use_scroll = visible_indices.len() > 6;
+                                let scroll_h = (visible_indices.len() as f32 * 52.0).clamp(240.0, 420.0);
+                                let hl_bg = ui.theme().accent.alpha(0.08);
+                                let render_rows = |ui: &mut Ui<'_>,
+                                                   texts: &mut [String],
+                                                   lines: &[UiLine],
+                                                   locate: Option<(usize, [f32; 4])>,
+                                                   copied_tag: &str,
+                                                   row_locate: &mut Option<(usize, [f32; 4], bool)>,
+                                                   row_copy: &mut Option<(usize, String)>| {
+                                    for &idx in &visible_indices {
+                                        let no = idx + 1;
+                                        let score = lines
+                                            .get(idx)
+                                            .map(|l| l.score.clone())
+                                            .unwrap_or_default();
+                                        let box_px = lines.get(idx).and_then(|l| l.box_px);
+                                        let is_located =
+                                            matches!(locate, Some((n, _)) if n == no);
+                                        let row_tag = format!("row-{no}");
+                                        ui.key(("ocr-row", no), |ui| {
+                                            let row_style = if is_located {
+                                                ui.row()
+                                                    .w_fill()
+                                                    .gap(6)
+                                                    .p(4)
+                                                    .bg(hl_bg)
+                                                    .rounded_sm()
+                                                    .items_center()
+                                            } else {
+                                                ui.row().w_fill().gap(6).items_center()
+                                            };
+                                            row_style.children(|ui| {
+                                                let no_btn = ui.button(format!("{no}")).small();
+                                                let no_clicked = if is_located {
+                                                    no_btn
+                                                        .primary()
+                                                        .tooltip(t(i18n::k::LOCATE_TIP))
+                                                        .clicked()
+                                                } else if box_px.is_some() {
+                                                    no_btn
+                                                        .outline()
+                                                        .tooltip(t(i18n::k::LOCATE_TIP))
+                                                        .clicked()
+                                                } else {
+                                                    no_btn.ghost().disabled(true).clicked()
+                                                };
+                                                if no_clicked {
+                                                    if let Some(b) = box_px {
+                                                        *row_locate = Some((no, b, is_located));
+                                                    }
+                                                }
+                                                if let Some(text_ref) = texts.get_mut(idx) {
+                                                    let rows = text_ref.lines().count().clamp(1, 10) as u32;
+                                                    ui.textarea(text_ref).multiline(rows).w_fill();
+                                                }
+                                                if !score.is_empty() {
+                                                    ui.text(score).text_sm().muted();
+                                                }
+                                                if ui
+                                                    .button(t(i18n::k::COPY_ROW_TIP))
+                                                    .icon(IconName::Copy)
+                                                    .icon_only()
+                                                    .small()
+                                                    .outline()
+                                                    .tooltip(t(i18n::k::COPY_ROW_TIP))
+                                                    .clicked()
+                                                {
+                                                    *row_copy = Some((idx, row_tag.clone()));
+                                                }
+                                                if copied_tag == row_tag {
+                                                    ui.badge(t(i18n::k::BTN_COPIED)).success();
+                                                }
+                                            });
+                                        });
+                                    }
+                                };
+
+                                if use_scroll {
+                                    ui.scroll().w_fill().h(scroll_h).children(|ui| {
+                                        ui.column().w_fill().gap(6).children(|ui| {
+                                            render_rows(
+                                                ui,
+                                                &mut self.texts,
+                                                &self.lines,
+                                                self.locate,
+                                                &self.copied_tag,
+                                                &mut row_locate,
+                                                &mut row_copy,
+                                            );
+                                        });
+                                    });
+                                } else {
+                                    ui.column().w_fill().gap(6).children(|ui| {
+                                        render_rows(
+                                            ui,
+                                            &mut self.texts,
+                                            &self.lines,
+                                            self.locate,
+                                            &self.copied_tag,
+                                            &mut row_locate,
+                                            &mut row_copy,
+                                        );
+                                    });
+                                }
+                            }
+
                             ui.separator();
                             let hint_icon_color = ui.theme().muted_foreground;
                             ui.row()
@@ -1600,14 +2132,35 @@ impl RumiApp {
                         .icon(IconName::Camera)
                         .description(t(i18n::k::MAIN_EMPTY_SUB))
                         .children(|ui| {
-                            if ui
-                                .button(t(i18n::k::BTN_REGION))
-                                .primary()
-                                .disabled(busy_flag)
-                                .clicked()
-                            {
-                                self.start_capture(Kind::Region);
-                            }
+                            ui.row().gap(8).items_center().children(|ui| {
+                                if ui
+                                    .button(t(i18n::k::BTN_REGION))
+                                    .icon(IconName::Crop)
+                                    .primary()
+                                    .disabled(busy_flag)
+                                    .clicked()
+                                {
+                                    self.start_capture(Kind::Region);
+                                }
+                                if ui
+                                    .button(t(i18n::k::BTN_PASTE))
+                                    .icon(IconName::Clipboard)
+                                    .outline()
+                                    .disabled(busy_flag)
+                                    .clicked()
+                                {
+                                    self.start_paste_ocr();
+                                }
+                                if ui
+                                    .button(t(i18n::k::BTN_OPEN_IMAGE))
+                                    .icon(IconName::Image)
+                                    .outline()
+                                    .disabled(busy_flag)
+                                    .clicked()
+                                {
+                                    trigger_open_image = true;
+                                }
+                            });
                         });
                 });
             }
@@ -1618,6 +2171,59 @@ impl RumiApp {
             }
         });
 
+        // 延迟动作处理
+        if let Some((no, b, was_located)) = row_locate {
+            self.locate = if was_located { None } else { Some((no, b)) };
+            self.bump_preview();
+        }
+        if let Some((idx, row_tag)) = row_copy {
+            if let Some(txt) = self.texts.get(idx).cloned() {
+                match copy_text(&txt) {
+                    Ok(()) => {
+                        self.copied_tag = row_tag;
+                        let msg = i18n::ts(&self.lang, i18n::k::TOAST_COPIED).to_string();
+                        self.push_toast(msg, ToastKind::Success);
+                    }
+                    Err(e) => {
+                        self.status = i18n::fill(i18n::tt(i18n::k::COPY_FAIL), e);
+                        self.push_toast(self.status.clone(), ToastKind::Danger);
+                    }
+                }
+            }
+        }
+        if trigger_open_image {
+            ui.show_file_dialog(
+                "main-open-image",
+                FileDialog::open_file().filter("Images", &MAIN_IMAGE_EXTS),
+            );
+        }
+        if trigger_export_txt {
+            ui.show_file_dialog(
+                "main-export-txt",
+                FileDialog::save_file()
+                    .file_name("rumi_ocr_result.txt")
+                    .filter("Text", &["txt"]),
+            );
+        }
+        if trigger_rerun {
+            if let Some(frame) = self.shot_frame.clone() {
+                let label = i18n::ts(&self.lang, i18n::k::BTN_RERUN_OCR).to_string();
+                self.copied_tag.clear();
+                self.start_recognize_frame(frame, label);
+            }
+        }
+        if trigger_clear {
+            self.clear_current_result();
+        }
+        if trigger_copy_all {
+            let sep = self.results_join_sep();
+            self.copy_all_results(sep);
+        }
+        if trigger_send_tr {
+            let sep = self.results_join_sep();
+            self.send_results_to_translate(sep);
+        }
+
         // 窗口列表选择对话框（xcap 平台）
         if let Some(bus) = self.bus.clone() {
             picker::draw_window_picker_dialog(
@@ -1627,6 +2233,55 @@ impl RumiApp {
                 &mut self.busy,
                 &mut self.status,
             );
+        }
+
+        // 识别页快捷键（置于输入框渲染之后，让聚焦的 textarea/text_input 优先 claim Cmd/Ctrl+V）
+        if ui.key_pressed(Key::Escape) {
+            if self.drag_start.is_some() {
+                self.drag_start = None;
+                self.esc_consumed = true;
+                self.bump_preview();
+            } else if !self.win_picker.open && self.edit_regions {
+                self.edit_regions = false;
+                self.esc_consumed = true;
+                self.bump_preview();
+            } else if !self.win_picker.open && self.locate.is_some() {
+                self.locate = None;
+                self.esc_consumed = true;
+                self.bump_preview();
+            }
+        }
+        if !self.busy && !self.win_picker.open && !self.perm_wait.open && !self.shortcuts_help_open {
+            if ui.shortcut_pressed(Shortcut::command('v')) {
+                self.start_paste_ocr();
+            } else if ui.shortcut_pressed(Shortcut::command('o')) {
+                ui.show_file_dialog(
+                    "main-open-image",
+                    FileDialog::open_file().filter("Images", &MAIN_IMAGE_EXTS),
+                );
+            } else if self.shot_frame.is_some() && ui.shortcut_pressed(Shortcut::command('r')) {
+                if let Some(frame) = self.shot_frame.clone() {
+                    let label = i18n::ts(&self.lang, i18n::k::BTN_RERUN_OCR).to_string();
+                    self.copied_tag.clear();
+                    self.start_recognize_frame(frame, label);
+                }
+            } else if ui.shortcut_pressed(Shortcut::command('s').shift()) {
+                self.start_capture(Kind::Region);
+            } else if ui.shortcut_pressed(Shortcut::command('f').shift()) {
+                self.start_capture(Kind::Full);
+            } else if ui.shortcut_pressed(Shortcut::command('i').shift()) {
+                self.edit_regions = !self.edit_regions;
+                self.drag_start = None;
+                self.bump_preview();
+            } else if !self.texts.is_empty() && ui.shortcut_pressed(Shortcut::command('c').shift())
+            {
+                let sep = self.results_join_sep();
+                self.copy_all_results(sep);
+            } else if !self.texts.is_empty() && ui.shortcut_pressed(Shortcut::command('t').shift())
+            {
+                let sep = self.results_join_sep();
+                self.send_results_to_translate(sep);
+            }
         }
     }
 
@@ -1702,7 +2357,10 @@ impl RumiApp {
                                 });
                                 self.ignore_regions = new;
                                 self.status = if saved.is_ok() {
-                                    format!("已添加忽略区域（共 {} 个）", self.ignore_regions.len())
+                                    i18n::fill(
+                                        i18n::ts(&self.lang, i18n::k::IGNORE_ADDED),
+                                        self.ignore_regions.len(),
+                                    )
                                 } else {
                                     format!("{}忽略区域写盘失败", i18n::tt(i18n::k::ERR_MARK))
                                 };
@@ -1715,15 +2373,27 @@ impl RumiApp {
                 } else {
                     let sx = fw as f64 / dw;
                     let sy = fh as f64 / dh;
-                    let ix0 = ((x0.min(x1) * sx).floor() as i64).clamp(0, fw as i64) as u32;
-                    let iy0 = ((y0.min(y1) * sy).floor() as i64).clamp(0, fh as i64) as u32;
-                    let ix1 = ((x1.max(x0) * sx).ceil() as i64).clamp(0, fw as i64) as u32;
-                    let iy1 = ((y1.max(y0) * sy).ceil() as i64).clamp(0, fh as i64) as u32;
-                    if ix1.saturating_sub(ix0) >= 4 && iy1.saturating_sub(iy0) >= 4 {
-                        if let (Some(bus), Some(frame)) =
-                            (self.bus.clone(), self.shot_frame.clone())
-                        {
-                            ocr_flow::spawn_crop_to_clipboard(bus, frame, ix0, iy0, ix1, iy1);
+                    if (x1 - x0).abs() < 4.0 && (y1 - y0).abs() < 4.0 {
+                        // 单击预览图：反向命中并高亮对应识别框与右侧结果行
+                        let ix = (x1 * sx) as f32;
+                        let iy = (y1 * sy) as f32;
+                        if let Some((no, b)) = hit_line_box(&self.lines, ix, iy) {
+                            let same = matches!(self.locate, Some((n, _)) if n == no);
+                            self.locate = if same { None } else { Some((no, b)) };
+                        } else if self.locate.is_some() {
+                            self.locate = None;
+                        }
+                    } else {
+                        let ix0 = ((x0.min(x1) * sx).floor() as i64).clamp(0, fw as i64) as u32;
+                        let iy0 = ((y0.min(y1) * sy).floor() as i64).clamp(0, fh as i64) as u32;
+                        let ix1 = ((x1.max(x0) * sx).ceil() as i64).clamp(0, fw as i64) as u32;
+                        let iy1 = ((y1.max(y0) * sy).ceil() as i64).clamp(0, fh as i64) as u32;
+                        if ix1.saturating_sub(ix0) >= 4 && iy1.saturating_sub(iy0) >= 4 {
+                            if let (Some(bus), Some(frame)) =
+                                (self.bus.clone(), self.shot_frame.clone())
+                            {
+                                ocr_flow::spawn_crop_to_clipboard(bus, frame, ix0, iy0, ix1, iy1);
+                            }
                         }
                     }
                 }
@@ -1749,53 +2419,122 @@ impl RumiApp {
         let t = |k: &'static str| i18n::ts(&lang, k);
         let now = ocr_flow::now_secs();
         let mut restore_idx: Option<usize> = None;
+        let mut copy_idx: Option<usize> = None;
         let mut remove_idx: Option<usize> = None;
         let mut clear_all = false;
+        let hist_len = self.history.len();
 
         ui.card().w_fill().p(12).gap(8).children(|ui| {
-            ui.row().w_fill().gap(8).children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if ui
+                    .button(t(i18n::k::HIST_TOGGLE_TIP))
+                    .icon(if self.hist_expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .tooltip(t(i18n::k::HIST_TOGGLE_TIP))
+                    .clicked()
+                {
+                    self.hist_expanded = !self.hist_expanded;
+                }
                 ui.heading(t(i18n::k::HIST_TITLE));
+                if hist_len > 0 {
+                    ui.badge(hist_len);
+                }
                 ui.spacer();
-                if !self.history.is_empty() && ui.button(t(i18n::k::HIST_CLEAR)).small().clicked() {
+                if hist_len > 0 && ui.button(t(i18n::k::HIST_CLEAR)).small().outline().clicked() {
                     clear_all = true;
                 }
             });
+            if !self.hist_expanded {
+                return;
+            }
             if self.history.is_empty() {
                 ui.text(t(i18n::k::HIST_EMPTY)).text_sm().muted();
             } else {
-                for (idx, it) in self.history.iter().enumerate() {
-                    let missing = self.hist_missing.contains(&it.at);
-                    let age = ocr_flow::history_age(&lang, it.at, now);
-                    ui.key(("hist", it.at, idx), |ui| {
-                        ui.row().w_fill().gap(6).children(|ui| {
-                            if ui
-                                .button(format!(
-                                    "{age} · {} ({})",
-                                    it.summary,
-                                    i18n::fill(t(i18n::k::HIST_LINES), it.count)
-                                ))
-                                .w_fill()
-                                .ghost()
-                                .small()
-                                .disabled(missing)
-                                .tooltip(t(i18n::k::HIST_RESTORE_HINT))
-                                .clicked()
-                            {
-                                restore_idx = Some(idx);
-                            }
-                            if missing {
-                                ui.text(t(i18n::k::HIST_MISSING)).text_sm().muted();
-                            }
-                            if ui
-                                .button("删除")
-                                .icon(IconName::Trash)
-                                .icon_only()
-                                .small()
-                                .danger()
-                                .tooltip(t(i18n::k::HIST_DEL_TIP))
-                                .clicked()
-                            {
-                                remove_idx = Some(idx);
+                if hist_len >= 4 {
+                    ui.text_input(&mut self.hist_filter)
+                        .icon(IconName::Search)
+                        .placeholder(t(i18n::k::HIST_SEARCH_PH))
+                        .clearable()
+                        .small()
+                        .w_fill();
+                }
+                let needle = self.hist_filter.trim().to_lowercase();
+                let filtered: Vec<usize> = self
+                    .history
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| {
+                        needle.is_empty()
+                            || it.summary.to_lowercase().contains(&needle)
+                            || it.texts.iter().any(|s| s.to_lowercase().contains(&needle))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+
+                if filtered.is_empty() {
+                    ui.text(t(i18n::k::RESULTS_NO_MATCH)).text_sm().muted();
+                } else {
+                    let hist_h = (filtered.len() as f32 * 38.0 + 8.0).clamp(44.0, 210.0);
+                    ui.scroll().w_fill().h(hist_h).children(|ui| {
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            for idx in filtered {
+                                let it = &self.history[idx];
+                                let missing = self.hist_missing.contains(&it.at);
+                                let age = ocr_flow::history_age(&lang, it.at, now);
+                                ui.key(("hist", it.at, idx), |ui| {
+                                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                        if let Some(thumb) = &it.thumb {
+                                            ui.image(thumb).size(28, 28);
+                                        }
+                                        if ui
+                                            .button(format!(
+                                                "{age} · {} ({})",
+                                                it.summary,
+                                                i18n::fill(t(i18n::k::HIST_LINES), it.count)
+                                            ))
+                                            .ghost()
+                                            .small()
+                                            .disabled(missing)
+                                            .tooltip(t(i18n::k::HIST_RESTORE_HINT))
+                                            .clicked()
+                                        {
+                                            restore_idx = Some(idx);
+                                        }
+                                        ui.spacer();
+                                        if missing {
+                                            ui.text(t(i18n::k::HIST_MISSING)).text_sm().muted();
+                                        }
+                                        if ui
+                                            .button(t(i18n::k::HIST_COPY_TIP))
+                                            .icon(IconName::Copy)
+                                            .icon_only()
+                                            .small()
+                                            .outline()
+                                            .disabled(it.texts.is_empty())
+                                            .tooltip(t(i18n::k::HIST_COPY_TIP))
+                                            .clicked()
+                                        {
+                                            copy_idx = Some(idx);
+                                        }
+                                        if ui
+                                            .button(t(i18n::k::HIST_DEL_TIP))
+                                            .icon(IconName::Trash)
+                                            .icon_only()
+                                            .small()
+                                            .danger()
+                                            .tooltip(t(i18n::k::HIST_DEL_TIP))
+                                            .clicked()
+                                        {
+                                            remove_idx = Some(idx);
+                                        }
+                                    });
+                                });
                             }
                         });
                     });
@@ -1810,8 +2549,26 @@ impl RumiApp {
                 .filter_map(|it| it.png_path)
                 .collect();
             self.hist_missing.clear();
+            self.hist_filter.clear();
             self.status = t(i18n::k::HIST_CLEARED).to_string();
+            self.push_toast(t(i18n::k::TOAST_CLEARED), ToastKind::Info);
             ocr_flow::spawn_remove_history_files(paths);
+            return;
+        }
+        if let Some(i) = copy_idx {
+            if let Some(it) = self.history.get(i) {
+                let joined = it.texts.join("\n");
+                match copy_text(&joined) {
+                    Ok(()) => {
+                        let msg = i18n::ts(&self.lang, i18n::k::TOAST_COPIED).to_string();
+                        self.push_toast(msg, ToastKind::Success);
+                    }
+                    Err(e) => {
+                        self.status = i18n::fill(i18n::tt(i18n::k::COPY_FAIL), e);
+                        self.push_toast(self.status.clone(), ToastKind::Danger);
+                    }
+                }
+            }
             return;
         }
         if let Some(i) = remove_idx {
@@ -1866,11 +2623,12 @@ impl RumiApp {
             if let Some(path) = paths.first() {
                 match logger::export_to(path) {
                     Ok(()) => {
-                        self.page_status =
+                        self.settings_status =
                             i18n::fill(i18n::tt(i18n::k::SET_LOG_EXPORTED), path.display());
                     }
                     Err(e) => {
-                        self.page_status = i18n::fill(i18n::tt(i18n::k::SET_LOG_EXPORT_FAIL), e);
+                        self.settings_status =
+                            i18n::fill(i18n::tt(i18n::k::SET_LOG_EXPORT_FAIL), e);
                     }
                 }
             }
@@ -1930,21 +2688,40 @@ impl RumiApp {
             ("tray".to_string(), t(i18n::k::SET_CLOSE_TRAY)),
             ("quit".to_string(), t(i18n::k::SET_CLOSE_QUIT)),
         ];
+        let is_dirty = self.form.is_dirty();
+        let mut trigger_save = false;
 
         ui.column().w_fill().gap(12).children(|ui| {
-            ui.row().w_fill().gap(10).children(|ui| {
+            // 页头 + 未保存标记 + 快速保存
+            ui.row().w_fill().gap(10).items_center().children(|ui| {
                 ui.title(t(i18n::k::PAGE_SETTINGS));
+                if is_dirty {
+                    ui.badge(t(i18n::k::SET_UNSAVED)).warning();
+                }
                 ui.spacer();
-                ui.text(format!("配置文件：{cfg_path}")).text_sm().muted();
+                ui.text(i18n::fill(t(i18n::k::SET_CONFIG_FILE), cfg_path))
+                    .text_sm()
+                    .muted()
+                    .truncate();
+                if ui
+                    .button(t(i18n::k::SET_SAVE))
+                    .icon(IconName::Save)
+                    .primary()
+                    .small()
+                    .tooltip(shortcut_label("S"))
+                    .clicked()
+                {
+                    trigger_save = true;
+                }
             });
 
-            // 引擎状态卡
+            // 卡片 1：引擎状态卡
             ui.card().w_fill().p(14).gap(8).children(|ui| {
-                ui.row().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
                     let b = ui.badge(match eng_tone {
-                        StatusTone::Ok => "正常",
-                        StatusTone::Warn => "就绪中",
-                        StatusTone::Bad => "异常",
+                        StatusTone::Ok => t(i18n::k::SET_ENG_OK),
+                        StatusTone::Warn => t(i18n::k::SET_ENG_WARN),
+                        StatusTone::Bad => t(i18n::k::SET_ENG_BAD),
                     });
                     match eng_tone {
                         StatusTone::Ok => {
@@ -1978,15 +2755,253 @@ impl RumiApp {
                 });
             });
 
-            draw_page_status_line(ui, &self.page_status);
+            draw_page_status_line(ui, &self.settings_status);
             if let Some(w) = load_warn {
                 let warn_color = ui.theme().warning;
                 ui.text(w).text_sm().text_color(warn_color);
             }
 
-            // 运行日志卡
+            // 卡片 2：常规、热键与截图（下拉/开关即改即存，文本框由保存按钮校验提交）
             ui.card().w_fill().p(14).gap(10).children(|ui| {
-                ui.row().w_fill().gap(10).children(|ui| {
+                ui.heading(t(i18n::k::SET_SEC_GENERAL));
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(i18n::k::SET_HOTKEY)).w(160);
+                    ui.text_input(&mut self.form.hotkey).w(220);
+                    ui.text(i18n::fill(t(i18n::k::SET_HOTKEY_HINT), &self.hotkey_hint))
+                        .text_sm()
+                        .muted();
+                });
+
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(i18n::k::SET_PORT)).w(160);
+                    ui.text_input(&mut self.form.port).w(220);
+                    ui.text(t(i18n::k::SET_PORT_HINT)).text_sm().muted();
+                });
+
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(i18n::k::SET_LANG)).w(160);
+                    ui.select(&mut self.form.lang, &lang_opts).w(220);
+                    ui.text(t(i18n::k::SET_LANG_HINT)).text_sm().muted();
+                });
+
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(i18n::k::SET_THEME)).w(160);
+                    if ui
+                        .select(&mut self.form.theme, &theme_opts)
+                        .w(220)
+                        .changed()
+                    {
+                        let v = self.form.theme.clone();
+                        let _ = settings::update(|s| {
+                            s.theme = v.clone();
+                            Ok(())
+                        });
+                        self.theme = v.clone();
+                        ui.set_appearance(appearance_from_theme(&v));
+                        let msg = if v == "light" {
+                            t(i18n::k::TOAST_THEME_LIGHT)
+                        } else {
+                            t(i18n::k::TOAST_THEME_DARK)
+                        };
+                        self.push_toast(msg, ToastKind::Info);
+                    }
+                });
+
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(i18n::k::SET_PICKER)).w(160);
+                    if ui
+                        .select(&mut self.form.picker_mode, &picker_opts)
+                        .w(220)
+                        .changed()
+                    {
+                        let v = self.form.picker_mode.clone();
+                        let _ = settings::update(|s| {
+                            s.picker_mode = v;
+                            Ok(())
+                        });
+                        self.push_toast(t(i18n::k::TOAST_SAVED), ToastKind::Success);
+                    }
+                    ui.text(t(i18n::k::SET_PICKER_HINT)).text_sm().muted();
+                });
+
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(i18n::k::SET_CLOSE_ACTION)).w(160);
+                    if ui
+                        .select(&mut self.form.close_action, &close_opts)
+                        .w(220)
+                        .changed()
+                    {
+                        let to_tray = self.form.close_action == "tray";
+                        self.close_to_tray = to_tray;
+                        let _ = settings::update(|s| {
+                            s.close_to_tray = to_tray;
+                            Ok(())
+                        });
+                        self.push_toast(t(i18n::k::TOAST_SAVED), ToastKind::Success);
+                    }
+                    ui.text(t(i18n::k::SET_CLOSE_HINT)).text_sm().muted();
+                });
+
+                ui.separator();
+                ui.flow().w_fill().gap(18).children(|ui| {
+                    if ui
+                        .switch(&mut self.form.notify, t(i18n::k::SET_NOTIFY))
+                        .tooltip(t(i18n::k::SET_NOTIFY_HINT))
+                        .changed()
+                    {
+                        let on = self.form.notify;
+                        let _ = settings::update(|s| {
+                            s.notify = on;
+                            Ok(())
+                        });
+                        self.push_toast(t(i18n::k::TOAST_SAVED), ToastKind::Success);
+                    }
+                    if ui
+                        .switch(&mut self.form.sound, t(i18n::k::SET_SOUND))
+                        .tooltip(t(i18n::k::SET_SOUND_HINT))
+                        .changed()
+                    {
+                        let on = self.form.sound;
+                        let _ = settings::update(|s| {
+                            s.sound = on;
+                            Ok(())
+                        });
+                        self.push_toast(t(i18n::k::TOAST_SAVED), ToastKind::Success);
+                    }
+                    if ui
+                        .switch(
+                            &mut self.form.hide_on_capture,
+                            t(i18n::k::SET_HIDE_ON_CAPTURE),
+                        )
+                        .tooltip(t(i18n::k::SET_HIDE_ON_CAPTURE_HINT))
+                        .changed()
+                    {
+                        let on = self.form.hide_on_capture;
+                        let _ = settings::update(|s| {
+                            s.hide_on_capture = on;
+                            Ok(())
+                        });
+                        self.push_toast(t(i18n::k::TOAST_SAVED), ToastKind::Success);
+                    }
+                });
+
+                ui.separator();
+                ui.text(t(i18n::k::SET_SEC_FILTER)).font_semibold().text_sm();
+                ui.textarea(&mut self.form.ignore_text)
+                    .placeholder("https?://  |  ^水印$")
+                    .multiline(4)
+                    .w_fill();
+                ui.text(t(i18n::k::SET_IGNORE_HINT)).text_sm().muted();
+            });
+
+            // 卡片 3：翻译引擎与镜像
+            ui.card().w_fill().p(14).gap(10).children(|ui| {
+                ui.heading(t(i18n::k::SET_SEC_TRANSLATE));
+                let tr_engine_opts = [
+                    ("offline".to_string(), t(translate_ui::tr::ENGINE_OFFLINE).to_string()),
+                    ("google".to_string(), t(translate_ui::tr::ENGINE_GOOGLE).to_string()),
+                    ("microsoft".to_string(), t(translate_ui::tr::ENGINE_MICROSOFT).to_string()),
+                    ("deepl".to_string(), t(translate_ui::tr::ENGINE_DEEPL).to_string()),
+                    ("deeplx".to_string(), t(translate_ui::tr::ENGINE_DEEPLX).to_string()),
+                    ("openai".to_string(), t(translate_ui::tr::ENGINE_OPENAI).to_string()),
+                ];
+                let tr_compute_opts = [
+                    ("int8".to_string(), t(translate_ui::tr::SET_COMPUTE_INT8).to_string()),
+                    ("float32".to_string(), t(translate_ui::tr::SET_COMPUTE_FLOAT32).to_string()),
+                ];
+                let tr_layout_opts = [
+                    ("inline".to_string(), t(translate_ui::tr::SET_LAYOUT_INLINE).to_string()),
+                    ("page".to_string(), t(translate_ui::tr::SET_LAYOUT_PAGE).to_string()),
+                    ("only".to_string(), t(translate_ui::tr::SET_LAYOUT_ONLY).to_string()),
+                ];
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_ENGINE)).w(160);
+                    ui.select(&mut self.form.tr_engine, &tr_engine_opts).w(220);
+                });
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_COMPUTE)).w(160);
+                    ui.select(&mut self.form.tr_compute, &tr_compute_opts).w(220);
+                });
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_LAYOUT)).w(160);
+                    ui.select(&mut self.form.tr_doc_layout, &tr_layout_opts).w(220);
+                });
+                ui.flow().w_fill().gap(18).children(|ui| {
+                    ui.switch(&mut self.form.tr_polish, t(translate_ui::tr::SET_POLISH));
+                    ui.switch(&mut self.form.tr_auto_ocr, t(translate_ui::tr::SET_AUTO_OCR));
+                });
+
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_DEEPL_KEY)).w(160);
+                    ui.text_input(&mut self.form.tr_deepl_key)
+                        .password()
+                        .revealable()
+                        .w(280);
+                    ui.checkbox(&mut self.form.tr_deepl_pro, t(translate_ui::tr::SET_DEEPL_PRO));
+                });
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_DEEPLX_URL)).w(160);
+                    ui.text_input(&mut self.form.tr_deeplx_url).w(320);
+                });
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_OPENAI_BASE)).w(160);
+                    ui.text_input(&mut self.form.tr_openai_base).w(320);
+                });
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_OPENAI_KEY)).w(160);
+                    ui.text_input(&mut self.form.tr_openai_key)
+                        .password()
+                        .revealable()
+                        .w(320);
+                });
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_OPENAI_MODEL)).w(160);
+                    ui.text_input(&mut self.form.tr_openai_model).w(220);
+                });
+                ui.text(t(translate_ui::tr::SET_GLOSSARY)).font_semibold().text_sm();
+                ui.textarea(&mut self.form.tr_glossary)
+                    .placeholder(t(translate_ui::tr::SET_GLOSSARY_PH))
+                    .multiline(3)
+                    .w_fill();
+                ui.text(t(translate_ui::tr::SET_MIRROR)).font_semibold().text_sm();
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_MIRROR_ARGOS)).w(160);
+                    ui.text_input(&mut self.form.tr_mirror_argos)
+                        .placeholder(t(translate_ui::tr::SET_MIRROR_PH))
+                        .w(320);
+                });
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_MIRROR_HF)).w(160);
+                    ui.text_input(&mut self.form.tr_mirror_hf)
+                        .placeholder(t(translate_ui::tr::SET_MIRROR_PH))
+                        .w(320);
+                });
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text(t(translate_ui::tr::SET_MIRROR_GITHUB)).w(160);
+                    ui.text_input(&mut self.form.tr_mirror_github)
+                        .placeholder(t(translate_ui::tr::SET_MIRROR_PH))
+                        .w(320);
+                });
+
+                ui.row().gap(8).children(|ui| {
+                    if ui
+                        .button(t(i18n::k::SET_SAVE))
+                        .icon(IconName::Save)
+                        .primary()
+                        .tooltip(shortcut_label("S"))
+                        .clicked()
+                    {
+                        trigger_save = true;
+                    }
+                    if ui.button(t(i18n::k::SET_EFFECT)).outline().clicked() {
+                        self.settings_status = i18n::tt(i18n::k::SET_EFFECT_TIP).to_string();
+                    }
+                });
+            });
+
+            // 卡片 4：运行日志（折叠置于底部）
+            ui.card().w_fill().p(14).gap(10).children(|ui| {
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
                     ui.column().gap(2).children(|ui| {
                         ui.heading(t(i18n::k::SET_LOG_TITLE));
                         ui.text(t(i18n::k::SET_LOG_HINT)).text_sm().muted();
@@ -2017,10 +3032,11 @@ impl RumiApp {
                     {
                         match copy_text(&logger::read_all()) {
                             Ok(()) => {
-                                self.page_status = i18n::tt(i18n::k::SET_LOG_COPIED).to_string();
+                                self.settings_status = i18n::tt(i18n::k::SET_LOG_COPIED).to_string();
+                                self.push_toast(t(i18n::k::TOAST_COPIED), ToastKind::Success);
                             }
                             Err(e) => {
-                                self.page_status =
+                                self.settings_status =
                                     i18n::fill(i18n::tt(i18n::k::SET_LOG_EXPORT_FAIL), e);
                             }
                         }
@@ -2029,7 +3045,7 @@ impl RumiApp {
                         .button(t(i18n::k::SET_LOG_EXPORT))
                         .icon(IconName::Download)
                         .small()
-                        .primary()
+                        .outline()
                         .clicked()
                     {
                         ui.show_file_dialog(
@@ -2044,187 +3060,17 @@ impl RumiApp {
                         .mono()
                         .multiline(10)
                         .w_fill();
-                    ui.text(format!("日志文件：{log_path_str}"))
+                    ui.text(i18n::fill(t(i18n::k::SET_LOG_FILE), log_path_str))
                         .text_sm()
                         .muted();
                 }
             });
-
-            // 常规设置表单
-            ui.card().w_fill().p(14).gap(10).children(|ui| {
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(i18n::k::SET_HOTKEY)).w(170);
-                    ui.text_input(&mut self.form.hotkey).w(220);
-                    ui.text(format!("当前 {}（保存即尝试重绑）", self.hotkey_hint))
-                        .text_sm()
-                        .muted();
-                });
-
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(i18n::k::SET_PORT)).w(170);
-                    ui.text_input(&mut self.form.port).w(220);
-                    ui.text("范围 1-65535，重启 HTTP 服务生效").text_sm().muted();
-                });
-
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(i18n::k::SET_LANG)).w(170);
-                    ui.select(&mut self.form.lang, &lang_opts).w(220);
-                    ui.text("保存后界面即时切换；插件 worker 重启")
-                        .text_sm()
-                        .muted();
-                });
-
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(i18n::k::SET_THEME)).w(170);
-                    if ui
-                        .select(&mut self.form.theme, &theme_opts)
-                        .w(220)
-                        .changed()
-                    {
-                        let v = self.form.theme.clone();
-                        let _ = settings::update(|s| {
-                            s.theme = v.clone();
-                            Ok(())
-                        });
-                        self.theme = v.clone();
-                        ui.set_appearance(appearance_from_theme(&v));
-                    }
-                });
-
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(i18n::k::SET_PICKER)).w(170);
-                    ui.select(&mut self.form.picker_mode, &picker_opts).w(220);
-                    ui.text(t(i18n::k::SET_PICKER_HINT)).text_sm().muted();
-                });
-
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(i18n::k::SET_CLOSE_ACTION)).w(170);
-                    if ui
-                        .select(&mut self.form.close_action, &close_opts)
-                        .w(220)
-                        .changed()
-                    {
-                        let to_tray = self.form.close_action == "tray";
-                        self.close_to_tray = to_tray;
-                        let _ = settings::update(|s| {
-                            s.close_to_tray = to_tray;
-                            Ok(())
-                        });
-                    }
-                    ui.text(t(i18n::k::SET_CLOSE_HINT)).text_sm().muted();
-                });
-
-                ui.checkbox(&mut self.form.notify, t(i18n::k::SET_NOTIFY))
-                    .tooltip(t(i18n::k::SET_NOTIFY_HINT));
-                ui.checkbox(&mut self.form.sound, t(i18n::k::SET_SOUND))
-                    .tooltip(t(i18n::k::SET_SOUND_HINT));
-                ui.checkbox(&mut self.form.hide_on_capture, t(i18n::k::SET_HIDE_ON_CAPTURE))
-                    .tooltip(t(i18n::k::SET_HIDE_ON_CAPTURE_HINT));
-
-                ui.separator();
-                ui.text(t(i18n::k::SET_IGNORE)).font_semibold().text_sm();
-                ui.textarea(&mut self.form.ignore_text)
-                    .placeholder("https?://\n^水印$")
-                    .multiline(4)
-                    .w_fill();
-                ui.text(t(i18n::k::SET_IGNORE_HINT)).text_sm().muted();
-
-                ui.separator();
-                ui.heading(t(translate_ui::tr::SET_SECTION));
-                let tr_engine_opts = [
-                    ("offline".to_string(), t(translate_ui::tr::ENGINE_OFFLINE).to_string()),
-                    ("google".to_string(), t(translate_ui::tr::ENGINE_GOOGLE).to_string()),
-                    ("microsoft".to_string(), t(translate_ui::tr::ENGINE_MICROSOFT).to_string()),
-                    ("deepl".to_string(), t(translate_ui::tr::ENGINE_DEEPL).to_string()),
-                    ("deeplx".to_string(), t(translate_ui::tr::ENGINE_DEEPLX).to_string()),
-                    ("openai".to_string(), t(translate_ui::tr::ENGINE_OPENAI).to_string()),
-                ];
-                let tr_compute_opts = [
-                    ("int8".to_string(), t(translate_ui::tr::SET_COMPUTE_INT8).to_string()),
-                    ("float32".to_string(), t(translate_ui::tr::SET_COMPUTE_FLOAT32).to_string()),
-                ];
-                let tr_layout_opts = [
-                    ("inline".to_string(), t(translate_ui::tr::SET_LAYOUT_INLINE).to_string()),
-                    ("page".to_string(), t(translate_ui::tr::SET_LAYOUT_PAGE).to_string()),
-                    ("only".to_string(), t(translate_ui::tr::SET_LAYOUT_ONLY).to_string()),
-                ];
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_ENGINE)).w(170);
-                    ui.select(&mut self.form.tr_engine, &tr_engine_opts).w(220);
-                });
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_COMPUTE)).w(170);
-                    ui.select(&mut self.form.tr_compute, &tr_compute_opts).w(220);
-                });
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_LAYOUT)).w(170);
-                    ui.select(&mut self.form.tr_doc_layout, &tr_layout_opts).w(220);
-                });
-                ui.checkbox(&mut self.form.tr_polish, t(translate_ui::tr::SET_POLISH));
-                ui.checkbox(&mut self.form.tr_auto_ocr, t(translate_ui::tr::SET_AUTO_OCR));
-
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_DEEPL_KEY)).w(170);
-                    ui.text_input(&mut self.form.tr_deepl_key).password().w(280);
-                    ui.checkbox(&mut self.form.tr_deepl_pro, t(translate_ui::tr::SET_DEEPL_PRO));
-                });
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_DEEPLX_URL)).w(170);
-                    ui.text_input(&mut self.form.tr_deeplx_url).w(320);
-                });
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_OPENAI_BASE)).w(170);
-                    ui.text_input(&mut self.form.tr_openai_base).w(320);
-                });
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_OPENAI_KEY)).w(170);
-                    ui.text_input(&mut self.form.tr_openai_key).password().w(320);
-                });
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_OPENAI_MODEL)).w(170);
-                    ui.text_input(&mut self.form.tr_openai_model).w(220);
-                });
-                ui.text(t(translate_ui::tr::SET_GLOSSARY)).font_semibold().text_sm();
-                ui.textarea(&mut self.form.tr_glossary)
-                    .placeholder(t(translate_ui::tr::SET_GLOSSARY_PH))
-                    .multiline(3)
-                    .w_fill();
-                ui.text(t(translate_ui::tr::SET_MIRROR)).font_semibold().text_sm();
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_MIRROR_ARGOS)).w(170);
-                    ui.text_input(&mut self.form.tr_mirror_argos)
-                        .placeholder(t(translate_ui::tr::SET_MIRROR_PH))
-                        .w(320);
-                });
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_MIRROR_HF)).w(170);
-                    ui.text_input(&mut self.form.tr_mirror_hf)
-                        .placeholder(t(translate_ui::tr::SET_MIRROR_PH))
-                        .w(320);
-                });
-                ui.row().w_fill().gap(12).children(|ui| {
-                    ui.text(t(translate_ui::tr::SET_MIRROR_GITHUB)).w(170);
-                    ui.text_input(&mut self.form.tr_mirror_github)
-                        .placeholder(t(translate_ui::tr::SET_MIRROR_PH))
-                        .w(320);
-                });
-
-                ui.row().gap(8).children(|ui| {
-                    if ui
-                        .button(t(i18n::k::SET_SAVE))
-                        .primary()
-                        .tooltip(shortcut_label("S"))
-                        .clicked()
-                    {
-                        self.save_settings_form(ui);
-                    }
-                    if ui.button(t(i18n::k::SET_EFFECT)).outline().clicked() {
-                        self.page_status = i18n::tt(i18n::k::SET_EFFECT_TIP).to_string();
-                    }
-                });
-            });
         });
-        if !self.win_picker.open && !self.perm_wait.open && ui.shortcut_pressed(Shortcut::command('s'))
+        if trigger_save
+            || (!self.win_picker.open
+                && !self.perm_wait.open
+                && !self.shortcuts_help_open
+                && ui.shortcut_pressed(Shortcut::command('s')))
         {
             self.save_settings_form(ui);
         }
@@ -2243,15 +3089,15 @@ impl RumiApp {
         let bad = settings::bad_ignore_rules(&ignore_rules);
 
         let Ok(port_n) = port_v.trim().parse::<u16>() else {
-            self.page_status = i18n::tt(i18n::k::SET_ERR_PORT_NUM).to_string();
+            self.settings_status = i18n::tt(i18n::k::SET_ERR_PORT_NUM).to_string();
             return;
         };
         if port_n == 0 {
-            self.page_status = i18n::tt(i18n::k::SET_ERR_PORT_RANGE).to_string();
+            self.settings_status = i18n::tt(i18n::k::SET_ERR_PORT_RANGE).to_string();
             return;
         }
         if let Err(e) = hotkey::validate(hotkey_v.trim()) {
-            self.page_status = i18n::fill(i18n::tt(i18n::k::SET_ERR_HOTKEY), e);
+            self.settings_status = i18n::fill(i18n::tt(i18n::k::SET_ERR_HOTKEY), e);
             return;
         }
 
@@ -2307,13 +3153,17 @@ impl RumiApp {
                 self.lang = lang_v.clone();
                 self.refresh_tray();
 
-                self.page_status = if bad.is_empty() {
-                    i18n::tt(i18n::k::SET_SAVED).to_string()
+                self.settings_status = if bad.is_empty() {
+                    let msg = i18n::tt(i18n::k::SET_SAVED).to_string();
+                    self.push_toast(i18n::ts(&self.lang, i18n::k::TOAST_SAVED), ToastKind::Success);
+                    msg
                 } else {
-                    i18n::filln(
+                    let msg = i18n::filln(
                         i18n::tt(i18n::k::SET_BAD_REGEX),
                         &[&bad.len(), &format!("{bad:?}")],
-                    )
+                    );
+                    self.push_toast(msg.clone(), ToastKind::Warning);
+                    msg
                 };
 
                 if lang_v != old_lang {
@@ -2330,7 +3180,7 @@ impl RumiApp {
                 }
             }
             Err(e) => {
-                self.page_status = format!("{}{e}", i18n::tt(i18n::k::ERR_MARK));
+                self.settings_status = format!("{}{e}", i18n::tt(i18n::k::ERR_MARK));
             }
         }
     }
@@ -2423,12 +3273,35 @@ impl App for RumiApp {
         let canvas_bg = ui.theme().background;
         let div_border = ui.theme().border;
         self.esc_consumed = false;
-        let modal_was_open = self.win_picker.open || self.perm_wait.open;
+        let modal_was_open = self.win_picker.open || self.perm_wait.open || self.shortcuts_help_open;
+        ui.set_toast_insets(cpui::Edges {
+            bottom: 36.0,
+            ..cpui::Edges::default()
+        });
         ui.column().fill().bg(canvas_bg).children(|ui| {
             self.draw_app_shell(ui, div_border);
         });
 
-        // 全局窗口与导航快捷键（退出 / 关闭 / macOS 最小化 / Cmd+Ctrl+1..5 与 , 切页）
+        // 排空待展示 Toast（底部留出状态栏高度）
+        for (msg, kind) in self.pending_toasts.drain(..) {
+            let toast = ui.toast(msg);
+            match kind {
+                ToastKind::Success => {
+                    let _ = toast.success();
+                }
+                ToastKind::Warning => {
+                    let _ = toast.warning();
+                }
+                ToastKind::Danger => {
+                    let _ = toast.danger();
+                }
+                ToastKind::Info => {
+                    let _ = toast.primary();
+                }
+            }
+        }
+
+        // 全局窗口与导航快捷键（退出 / 关闭 / macOS 最小化 / 快捷键一览 / Cmd+Ctrl+1..5 与 , 切页）
         let quit_shortcut_pressed = ui.shortcut_pressed(Shortcut::command('q'));
         let close_shortcut_pressed = ui.shortcut_pressed(close_window_shortcut(cfg!(target_os = "macos")));
         let minimize_shortcut_pressed =
@@ -2439,6 +3312,10 @@ impl App for RumiApp {
             logger::info("window", "[window] 退出快捷键 → 退出程序".into());
             ui.close_window();
             return;
+        }
+        if !modal_was_open && ui.shortcut_pressed(Shortcut::command('/')) {
+            self.shortcuts_help_open = true;
+            self.need_open_shortcuts_dialog = true;
         }
         if !modal_was_open {
             for ch in ['1', '2', '3', '4', '5', ','] {
@@ -2566,6 +3443,27 @@ impl App for RumiApp {
                     );
                 } else {
                     picker::draw_rect_border(frame, ir, 1.0, Color::hex(0xcc3d31).alpha(0.65));
+                }
+            }
+
+            // 全部识别框淡色轮廓（开启时便于点击反向定位）
+            if self.show_all_boxes {
+                let sx = img_rect.w / img.width.max(1) as f32;
+                let sy = img_rect.h / img.height.max(1) as f32;
+                let outline = Color::hex(0x3f5be0).alpha(0.32);
+                for (idx, line) in self.lines.iter().enumerate() {
+                    if let Some(b) = line.box_px {
+                        let is_sel = matches!(self.locate, Some((n, _)) if n == idx + 1);
+                        if !is_sel {
+                            let lr = Rect::new(
+                                img_rect.x + b[0] * sx,
+                                img_rect.y + b[1] * sy,
+                                ((b[2] - b[0]).max(1.0) * sx).max(2.0),
+                                ((b[3] - b[1]).max(1.0) * sy).max(2.0),
+                            );
+                            picker::draw_rect_border(frame, lr, 1.0, outline);
+                        }
+                    }
                 }
             }
 
@@ -2979,6 +3877,38 @@ mod tests {
     }
 
     #[test]
+    fn hit_line_box_picks_smallest_containing_box() {
+        let lines = vec![
+            UiLine {
+                text: "outer".into(),
+                score: "0.90".into(),
+                box_px: Some([0.0, 0.0, 200.0, 100.0]),
+            },
+            UiLine {
+                text: "inner".into(),
+                score: "0.99".into(),
+                box_px: Some([40.0, 20.0, 120.0, 60.0]),
+            },
+            UiLine {
+                text: "nobox".into(),
+                score: "0.80".into(),
+                box_px: None,
+            },
+        ];
+        assert_eq!(hit_line_box(&lines, 60.0, 40.0), Some((2, [40.0, 20.0, 120.0, 60.0])));
+        assert_eq!(hit_line_box(&lines, 10.0, 10.0), Some((1, [0.0, 0.0, 200.0, 100.0])));
+        assert_eq!(hit_line_box(&lines, 300.0, 300.0), None);
+    }
+
+    #[test]
+    fn settings_form_is_dirty_tracks_unsaved_edits() {
+        let mut form = SettingsForm::from_settings();
+        assert!(!form.is_dirty());
+        form.hotkey.push('x');
+        assert!(form.is_dirty());
+    }
+
+    #[test]
     fn offscreen_renders_all_four_tabs() {
         let mut app = RumiApp::new(None);
         app.bus = Some(UiBus::new(app.tx.clone(), cpui::Waker::new(|| {})));
@@ -2999,6 +3929,256 @@ mod tests {
                 "Tab {tab} 离屏渲染像素过于单一（实际 {} 种）",
                 distinct.len()
             );
+        }
+    }
+
+    fn save_snapshot_png(snap: &cpui::Snapshot, path: &std::path::Path) {
+        let mut rgba = Vec::with_capacity(snap.pixels.len() * 4);
+        for &px in &snap.pixels {
+            rgba.push(((px >> 16) & 0xff) as u8);
+            rgba.push(((px >> 8) & 0xff) as u8);
+            rgba.push((px & 0xff) as u8);
+            rgba.push(255);
+        }
+        let img = image::RgbaImage::from_raw(snap.width, snap.height, rgba)
+            .expect("snapshot buffer size matches");
+        img.save(path).expect("save png");
+    }
+
+    fn make_demo_frame(w: u32, h: u32) -> Frame {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let mut r = 248u8;
+                let mut g = 250u8;
+                let mut b = 253u8;
+                if y < 64 {
+                    r = 63;
+                    g = 91;
+                    b = 224;
+                } else if (96..136).contains(&y) && (40..560).contains(&x)
+                    || (164..200).contains(&y) && (40..510).contains(&x)
+                    || (228..264).contains(&y) && (40..600).contains(&x)
+                    || (292..328).contains(&y) && (40..470).contains(&x)
+                    || (356..392).contains(&y) && (40..540).contains(&x)
+                {
+                    r = 45;
+                    g = 55;
+                    b = 72;
+                }
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = 255;
+            }
+        }
+        Frame {
+            width: w,
+            height: h,
+            rgba,
+        }
+    }
+
+    fn make_demo_thumb(color: [u8; 3]) -> cpui::Bitmap {
+        let mut rgba = vec![0u8; 32 * 32 * 4];
+        for y in 0..32 {
+            for x in 0..32 {
+                let i = (y * 32 + x) * 4;
+                let stripe = y < 8;
+                rgba[i] = if stripe { color[0] } else { 232 };
+                rgba[i + 1] = if stripe { color[1] } else { 237 };
+                rgba[i + 2] = if stripe { color[2] } else { 246 };
+                rgba[i + 3] = 255;
+            }
+        }
+        cpui::Bitmap::from_rgba(32, 32, rgba).unwrap()
+    }
+
+    #[test]
+    #[ignore]
+    fn export_ui_review_pngs() {
+        let out_dir = PathBuf::from(
+            std::env::var("RUMI_VISUAL_REVIEW_DIR").unwrap_or_else(|_| "/tmp/rumi-ui-review".into()),
+        );
+        std::fs::create_dir_all(&out_dir).expect("create review dir");
+
+        let make_app = |theme_name: &str| {
+            let mut app = RumiApp::new(None);
+            app.bus = Some(UiBus::new(app.tx.clone(), cpui::Waker::new(|| {})));
+            app.theme = theme_name.to_string();
+            app.form.theme = theme_name.to_string();
+            app.engine_st = EngineState::Ready;
+            app.backend = "xcap".to_string();
+            app.caps_text = "region=true fullscreen=true".to_string();
+            app.session = "wayland".to_string();
+            app
+        };
+
+        let render_and_save = |app: &mut RumiApp, dark: bool, filename: &str, settle_ms: u64| {
+            let theme = if dark {
+                rumi_dark_theme()
+            } else {
+                rumi_light_theme()
+            };
+            let mut target = cpui::Offscreen::new(1280.0, 800.0, 1.0).expect("Offscreen ok");
+            let mut ctx = cpui::Context::new(theme);
+            ctx.frame(&mut target, app);
+            if settle_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+            }
+            ctx.frame(&mut target, app);
+            if settle_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                ctx.frame(&mut target, app);
+            }
+            let snap = target.snapshot();
+            save_snapshot_png(&snap, &out_dir.join(filename));
+        };
+
+        for (dark, mode) in [(false, "light"), (true, "dark")] {
+            // 1. main empty
+            let mut app = make_app(mode);
+            app.tab = TAB_MAIN;
+            render_and_save(&mut app, dark, &format!("main_empty_{mode}.png"), 0);
+
+            // 2. main filled
+            let mut app = make_app(mode);
+            app.tab = TAB_MAIN;
+            app.set_preview_frame(Some(make_demo_frame(640, 440)));
+            let demo_lines = vec![
+                UiLine {
+                    text: "Rumi OCR 桌面识别引擎 v0.2.1".into(),
+                    score: "0.99".into(),
+                    box_px: Some([36.0, 18.0, 420.0, 52.0]),
+                },
+                UiLine {
+                    text: "纯 CPU 零 WebKitGTK 渲染，启动迅速".into(),
+                    score: "0.98".into(),
+                    box_px: Some([36.0, 92.0, 566.0, 140.0]),
+                },
+                UiLine {
+                    text: "支持点击预览框反向高亮右侧对应行".into(),
+                    score: "0.97".into(),
+                    box_px: Some([36.0, 160.0, 516.0, 204.0]),
+                },
+                UiLine {
+                    text: "忽略区域支持红框水印屏蔽与一键重识".into(),
+                    score: "0.99".into(),
+                    box_px: Some([36.0, 224.0, 606.0, 268.0]),
+                },
+                UiLine {
+                    text: "多栏文档与学术双列论文自动切分".into(),
+                    score: "0.96".into(),
+                    box_px: Some([36.0, 288.0, 476.0, 332.0]),
+                },
+                UiLine {
+                    text: "快捷键一览：Cmd/Ctrl + / 随时唤起".into(),
+                    score: "0.98".into(),
+                    box_px: Some([36.0, 352.0, 546.0, 396.0]),
+                },
+            ];
+            app.texts = demo_lines.iter().map(|l| l.text.clone()).collect();
+            app.lines = demo_lines;
+            app.locate = Some((2, [36.0, 92.0, 566.0, 140.0]));
+            app.ignore_regions = vec![[0.72, 0.86, 0.96, 0.96]];
+            let now = ocr_flow::now_secs();
+            app.history = vec![
+                HistoryItem {
+                    at: now - 30,
+                    summary: "Rumi OCR 桌面识别引擎".into(),
+                    count: 6,
+                    png_path: None,
+                    thumb: Some(make_demo_thumb([63, 91, 224])),
+                    w: 640,
+                    h: 440,
+                    texts: app.texts.clone(),
+                    scores: vec!["0.99".into(); 6],
+                },
+                HistoryItem {
+                    at: now - 320,
+                    summary: "会议纪要扫描件第 3 页".into(),
+                    count: 14,
+                    png_path: None,
+                    thumb: Some(make_demo_thumb([18, 128, 88])),
+                    w: 1200,
+                    h: 1600,
+                    texts: vec!["会议纪要内容".into()],
+                    scores: vec!["0.97".into()],
+                },
+                HistoryItem {
+                    at: now - 1900,
+                    summary: "发票抬头与纳税人识别号".into(),
+                    count: 9,
+                    png_path: None,
+                    thumb: Some(make_demo_thumb([143, 99, 20])),
+                    w: 800,
+                    h: 500,
+                    texts: vec!["发票代码 011002300111".into()],
+                    scores: vec!["0.99".into()],
+                },
+            ];
+            app.status = "✅ 区域(原生)识别完成：6 行 · 0.3s".into();
+            app.push_toast("已复制到剪贴板", ToastKind::Success);
+            render_and_save(&mut app, dark, &format!("main_filled_{mode}.png"), 260);
+
+            // 3. batch
+            let mut app = make_app(mode);
+            app.tab = TAB_BATCH;
+            app.busy = true;
+            app.batch.progress = Some((2, 4));
+            app.batch.status = "⏳ 正在批量识别…".into();
+            app.batch.files = vec![
+                "/home/user/docs/report_page_01.png".into(),
+                "/home/user/docs/report_page_02.png".into(),
+                "/home/user/docs/contract_scan.pdf".into(),
+                "/home/user/docs/invoice_2026.jpg".into(),
+            ];
+            app.batch.results = Some(vec![
+                batch::BatchFileOut::ok(
+                    "/home/user/docs/report_page_01.png".into(),
+                    vec![vec![
+                        UiLine { text: "第一页摘要：季度同比增长 18.4%".into(), score: "0.99".into(), box_px: None },
+                        UiLine { text: "关键指标全部达成年度预期目标".into(), score: "0.98".into(), box_px: None },
+                    ]],
+                    vec![],
+                    vec![],
+                    vec![],
+                ),
+                batch::BatchFileOut::err(
+                    "/home/user/docs/invoice_2026.jpg".into(),
+                    "文件读取失败：权限不足".into(),
+                ),
+            ]);
+            render_and_save(&mut app, dark, &format!("batch_{mode}.png"), 0);
+
+            // 4. translate (wide side-by-side)
+            let mut app = make_app(mode);
+            app.tab = TAB_TRANSLATE;
+            app.translate.from_sel = "zh".into();
+            app.translate.to_sel = "en".into();
+            app.translate.source = "Rumi OCR 是一款基于纯 CPU 渲染的轻量级桌面识别工具，内置离线翻译、多栏切分与批量 PDF 导出能力。".into();
+            app.translate.result = "Rumi OCR is a lightweight desktop OCR tool powered by pure CPU rendering, with built-in offline translation, multi-column segmentation, and batch searchable PDF export.".into();
+            app.translate.elapsed = "0.4s".into();
+            render_and_save(&mut app, dark, &format!("translate_{mode}.png"), 0);
+
+            // 5. plugins
+            let mut app = make_app(mode);
+            app.tab = TAB_PLUGINS;
+            render_and_save(&mut app, dark, &format!("plugins_{mode}.png"), 0);
+
+            // 6. settings (with unsaved badge visible)
+            let mut app = make_app(mode);
+            app.tab = TAB_SETTINGS;
+            app.form.port = "4399".into();
+            render_and_save(&mut app, dark, &format!("settings_{mode}.png"), 0);
+
+            // 7. shortcuts dialog
+            let mut app = make_app(mode);
+            app.tab = TAB_MAIN;
+            app.shortcuts_help_open = true;
+            app.need_open_shortcuts_dialog = true;
+            render_and_save(&mut app, dark, &format!("shortcuts_dialog_{mode}.png"), 260);
         }
     }
 }
