@@ -107,6 +107,9 @@ pub(crate) struct RumiApp {
     pub(crate) last_idle_sweep: Instant,
     pub(crate) reopen_main: bool,
     pub(crate) reopen_main_token: Option<String>,
+    pub(crate) reopen_from_macos_event: bool,
+    pub(crate) pending_macos_activate: bool,
+    pub(crate) pending_macos_activate_allow_open: bool,
     pub(crate) picker_capturing: bool,
     pub(crate) picker_window_open: bool,
     pub(crate) native_capture_hidden: bool,
@@ -218,6 +221,9 @@ impl RumiApp {
             last_idle_sweep: Instant::now(),
             reopen_main: false,
             reopen_main_token: None,
+            reopen_from_macos_event: false,
+            pending_macos_activate: false,
+            pending_macos_activate_allow_open: false,
             picker_capturing: false,
             picker_window_open: false,
             native_capture_hidden: false,
@@ -1659,6 +1665,13 @@ impl App for RumiApp {
             }
         }
 
+        // macOS 点击 Dock 或 Finder 再次双击已运行应用会触发 applicationShouldHandleReopen:
+        if app.reopened() {
+            logger::info("window", "[window] macOS Reopen → 打开/置顶主窗口".into());
+            self.reopen_from_macos_event = true;
+            self.request_open_main(None);
+        }
+
         // 单实例二次启动唤窗
         let activations: Vec<Option<String>> = self
             .instance
@@ -1667,6 +1680,7 @@ impl App for RumiApp {
             .map(|act| act.activation_token().map(ToOwned::to_owned))
             .collect();
         for token in activations {
+            logger::info("instance", "[instance] 收到二次启动激活请求".into());
             self.request_open_main(token);
         }
 
@@ -1780,16 +1794,40 @@ impl App for RumiApp {
             self.reopen_main = false;
             self.hidden_to_tray = false;
             self.background_hold = false;
-            opened_this_tick = true;
+            let from_reopen_event = std::mem::take(&mut self.reopen_from_macos_event);
+            let allow_open = !from_reopen_event;
             let token = self.reopen_main_token.take();
+            let main_open = app.windows().contains(&Window::MAIN);
+            logger::info(
+                "window",
+                format!("[window] 唤出主窗口 (main_open={main_open}, allow_open={allow_open})"),
+            );
             platform::set_dock_visible(true);
-            app.open_window(Window::MAIN, self.main_window_options());
-            app.focus_window_with_token(Window::MAIN, token.as_deref());
-            platform::activate_app_foreground();
+            if !main_open {
+                opened_this_tick = true;
+                app.open_window(Window::MAIN, self.main_window_options());
+                app.focus_window_with_token(Window::MAIN, token.as_deref());
+                // open_window 延迟到 Runner::apply 执行，延后一拍再做 macOS 前置激活
+                self.pending_macos_activate = true;
+                self.pending_macos_activate_allow_open = allow_open;
+                app.waker().wake();
+            } else {
+                app.show_window(Window::MAIN);
+                app.focus_window_with_token(Window::MAIN, token.as_deref());
+                platform::activate_app_foreground(true, allow_open);
+            }
             self.maybe_reload_shot_frame();
         }
 
+        if self.pending_macos_activate && app.windows().contains(&Window::MAIN) {
+            self.pending_macos_activate = false;
+            let allow_open = std::mem::take(&mut self.pending_macos_activate_allow_open);
+            app.focus_window(Window::MAIN);
+            platform::activate_app_foreground(true, allow_open);
+        }
+
         let in_capture_transition = self.picker_capturing
+            || self.picker_window_open
             || self.native_capture_hidden
             || self.reopen_main
             || self.reopen_main_after_close;

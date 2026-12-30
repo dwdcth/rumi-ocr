@@ -49,7 +49,13 @@ fn main() -> Result<(), cpui::Error> {
 
     let instance = match SingleInstance::acquire(tray::APP_ID) {
         Ok(Acquired::Held(inst)) => Some(inst),
-        Ok(Acquired::Forwarded) => return Ok(()),
+        Ok(Acquired::Forwarded) => {
+            logger::info(
+                "instance",
+                "[instance] 检测到已有运行实例，已转发唤窗请求并退出".into(),
+            );
+            return Ok(());
+        }
         Err(e) => {
             logger::err("instance", format!("[instance] 单实例锁不可用，继续启动: {e}"));
             None
@@ -57,15 +63,26 @@ fn main() -> Result<(), cpui::Error> {
     };
 
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let silent = platform::should_start_silent(&args, settings::get().launch_minimized, first_run);
+    let launch_minimized = settings::get().launch_minimized;
+    let silent = platform::should_start_silent(&args, launch_minimized, first_run);
+    logger::info(
+        "window",
+        format!(
+            "[window] 启动参数 first_run={first_run} launch_minimized={launch_minimized} silent={silent} args={args:?}"
+        ),
+    );
     let mut app = app::RumiApp::new(instance);
-    if silent {
+    let res = if silent {
         app.background_hold = true;
         logger::info("window", "[window] 以静默后台模式启动驻留托盘".into());
         cpui::run_in_background(app.main_window_options(), app)
     } else {
         cpui::run(app.main_window_options(), app)
+    };
+    if let Err(ref e) = res {
+        logger::err("window", format!("[window] 事件循环异常退出: {e}"));
     }
+    res
 }
 
 #[cfg(test)]

@@ -120,9 +120,10 @@ pub fn set_dock_visible(visible: bool) {
 
 /// 唤窗前置激活（仅在主事件循环调用）。
 ///
-/// macOS 14+/15+ 协作式激活下先恢复 `Regular(0)`，禁止在 `prev_policy != 0` 时因 `isActive`
-/// 提前返回；并以 2s 节流的 `/usr/bin/open -a <bundle>` 作为兜底。
-pub fn activate_app_foreground() {
+/// macOS 14+/15+ 协作式激活下先恢复 `Regular(0)`，当 `force == true` 或之前处于 `Accessory`
+/// 态时不因短暂 `isActive == YES` 提前返回；`allow_open_fallback == false`（如由
+/// `applicationShouldHandleReopen:` 触发）时跳过 `/usr/bin/open -a` 以避免自激循环。
+pub fn activate_app_foreground(force: bool, allow_open_fallback: bool) {
     #[cfg(target_os = "macos")]
     {
         use std::process::{Command, Stdio};
@@ -130,11 +131,11 @@ pub fn activate_app_foreground() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         use objc2::runtime::{AnyObject, Bool};
-        use objc2::{class, msg_send};
+        use objc2::{class, msg_send, sel};
 
         static LAST_OPEN_SECS: AtomicU64 = AtomicU64::new(0);
 
-        let already_active = unsafe {
+        let (prev_policy, active_before) = unsafe {
             let ns_app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             if ns_app.is_null() {
                 return;
@@ -144,23 +145,27 @@ pub fn activate_app_foreground() {
                 let _: Bool = msg_send![ns_app, setActivationPolicy: 0_isize];
             }
             let active: Bool = msg_send![ns_app, isActive];
-            if prev_policy == 0 && active.as_bool() {
-                true
-            } else {
-                let _: () = msg_send![ns_app, unhide: std::ptr::null::<AnyObject>()];
-                let running: *mut AnyObject =
-                    msg_send![class!(NSRunningApplication), currentApplication];
-                if !running.is_null() {
-                    // AppKit SDK verified: setActivationPolicy: & activateWithOptions: return BOOL,
-                    // while activateIgnoringOtherApps: returns void (NSApplication.h:212,296 / NSRunningApplication.h:148).
-                    // NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps = 3
-                    let _: Bool = msg_send![running, activateWithOptions: 3_usize];
-                }
-                let _: () = msg_send![ns_app, activateIgnoringOtherApps: Bool::YES];
-                false
+            let active_bool = active.as_bool();
+            if !force && prev_policy == 0 && active_bool {
+                return;
             }
+            let _: () = msg_send![ns_app, unhide: std::ptr::null::<AnyObject>()];
+            let running: *mut AnyObject =
+                msg_send![class!(NSRunningApplication), currentApplication];
+            if !running.is_null() {
+                // AppKit SDK verified: setActivationPolicy: & activateWithOptions: return BOOL,
+                // while activateIgnoringOtherApps: returns void (NSApplication.h:212,296 / NSRunningApplication.h:148).
+                // NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps = 3
+                let _: Bool = msg_send![running, activateWithOptions: 3_usize];
+            }
+            let has_activate: Bool = msg_send![ns_app, respondsToSelector: sel!(activate)];
+            if has_activate.as_bool() {
+                let _: () = msg_send![ns_app, activate];
+            }
+            let _: () = msg_send![ns_app, activateIgnoringOtherApps: Bool::YES];
+            (prev_policy, active_bool)
         };
-        if already_active {
+        if !allow_open_fallback || (active_before && prev_policy == 0) {
             return;
         }
         let now = SystemTime::now()
@@ -191,6 +196,10 @@ pub fn activate_app_foreground() {
                 .stderr(Stdio::null())
                 .spawn();
         }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (force, allow_open_fallback);
     }
 }
 
