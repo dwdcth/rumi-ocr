@@ -7,9 +7,7 @@
 //! - Windows：`powershell.exe` + `CREATE_NO_WINDOW` + 环境变量传参（零字符串拼接），
 //!   同时清理另一种语言的旧 `.lnk` 避免桌面双份。
 
-use std::path::Path;
-#[cfg(any(target_os = "linux", test))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 const ICON_512_PNG: &[u8] = include_bytes!("../assets/icon-512.png");
