@@ -401,7 +401,7 @@ for lproj, expected in (
 ):
     sp = os.path.join(v_contents, "Resources", lproj, "InfoPlist.strings")
     assert os.path.isfile(sp), f"missing {sp}"
-    with open(sp, encoding="utf-8") as f:
+    with open(sp, encoding="utf-16") as f:
         text = f.read()
     assert f'"CFBundleDisplayName" = "{expected}"' in text, f"unexpected {sp}: {text}"
 assert os.path.islink(os.path.join(v_root, "Applications"))

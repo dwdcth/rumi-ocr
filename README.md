@@ -79,7 +79,7 @@ cargo run -p rumi-translate -- --engine google --to zh "text" # 在线翻译
 
 ### 预编译包（6 平台）
 
-[Releases](https://github.com/dwdcth/rumi-ocr/releases) 提供 6 个平台包：Linux x64 / arm64、Windows x64、macOS x64 / arm64、龙芯 loongarch64（新世界）；GitHub Actions `release.yml` 已改为手动 `workflow_dispatch` 触发，本地也可通过 `scripts/cross-release-local.sh` 在单一 Linux 宿主完成全 6 架构交叉编译。
+[Releases](https://github.com/dwdcth/rumi-ocr/releases) 提供 6 个平台包：Linux x64 / arm64、Windows x64、macOS x64 / arm64、龙芯 loongarch64（新世界）；GitHub Actions `release.yml` 支持推送 `v*` tag 自动触发与手动 `workflow_dispatch` 触发，本地也可通过 `scripts/cross-release-local.sh` 在单一 Linux 宿主完成全 6 架构交叉编译。
 解压后：
 
 - **Windows**：`onnxruntime.dll` 已随包（与 exe 同目录），静态 `/MT` CRT（免装 VC++ Redistributable），直接运行 `rumi-ui.exe` 或 `rumi-server.exe`
