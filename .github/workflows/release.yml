@@ -356,7 +356,7 @@ jobs:
     env:
       MACOS_ARCH: ${{ matrix.target == 'aarch64-apple-darwin' && 'arm64' || 'x86_64' }}
       ORT_RID: ${{ matrix.target == 'aarch64-apple-darwin' && 'osx-arm64' || 'osx-x64' }}
-      MACOS_SDK_DIR: ${{ runner.temp }}/macos-sdk
+      MACOS_SDK_DIR: /tmp/macos-sdk
     steps:
       - uses: actions/checkout@v4
 
