@@ -231,7 +231,10 @@ fn export_dual_pdfs(outs: &[BatchFileOut], dir: &Path) -> String {
             Err(e) => errs.push(format!("{}: {e}", short_name(&o.path))),
         }
     }
-    let mut s = format!("✅ 导出 {ok} 个（写入 {written} 行/跳过 {skipped} 行）");
+    let mut s = i18n::filln(
+        i18n::tt(i18n::k::BATCH_DUAL_PDF_SUMMARY),
+        &[&ok, &written, &skipped],
+    );
     for e in &errs {
         s.push_str(&format!("；❌ {e}"));
     }
@@ -312,7 +315,7 @@ fn walk_dir(dir: &Path, out: &mut Vec<String>) -> bool {
             let matched = e
                 .path()
                 .extension()
-                .map_or(false, |ext| BATCH_EXTS.iter().any(|x| ext.eq_ignore_ascii_case(x)));
+                .is_some_and(|ext| BATCH_EXTS.iter().any(|x| ext.eq_ignore_ascii_case(x)));
             if matched {
                 if out.len() >= FOLDER_SCAN_CAP {
                     return true;
@@ -334,7 +337,7 @@ fn timestamp() -> String {
 
 fn is_supported_file(path: &Path) -> bool {
     path.extension()
-        .map_or(false, |ext| BATCH_EXTS.iter().any(|x| ext.eq_ignore_ascii_case(x)))
+        .is_some_and(|ext| BATCH_EXTS.iter().any(|x| ext.eq_ignore_ascii_case(x)))
 }
 
 /// 保持原顺序追加并去重路径（防止拖放/多选重复识别同一文件）。
@@ -370,6 +373,8 @@ pub struct BatchState {
     pub qr_scale: String,
     pub qr_png_bytes: Option<Vec<u8>>,
     pub qr_bitmap: Option<Bitmap>,
+    /// 关窗进入托盘驻留后是否已释放 `page_pngs`/`lines_full`（文本结果仍保留）。
+    pub dual_pdf_evicted: bool,
 }
 
 impl Default for BatchState {
@@ -385,6 +390,111 @@ impl Default for BatchState {
             qr_scale: "8".to_string(),
             qr_png_bytes: None,
             qr_bitmap: None,
+            dual_pdf_evicted: false,
+        }
+    }
+}
+
+impl BatchState {
+    /// 关窗进入托盘驻留时释放大体积派生缓存（二维码位图、各页 PNG 与原始框坐标）。
+    ///
+    /// 保留识别文本行、二维码文本与错误状态，重开窗口后仍可查看、复制、导出 TXT/MD；
+    /// 并置位 `dual_pdf_evicted` 提示用户重新识别后再导出双层 PDF。
+    pub fn release_heavy_caches_for_tray(&mut self) -> usize {
+        self.qr_bitmap = None;
+        let mut freed_pages = 0usize;
+        if let Some(outs) = &mut self.results {
+            for o in outs {
+                if !o.page_pngs.is_empty() {
+                    freed_pages += o.page_pngs.len();
+                    o.page_pngs.clear();
+                    o.page_pngs.shrink_to_fit();
+                }
+                if !o.lines_full.is_empty() {
+                    o.lines_full.clear();
+                    o.lines_full.shrink_to_fit();
+                }
+            }
+        }
+        if freed_pages > 0 {
+            self.dual_pdf_evicted = true;
+        }
+        freed_pages
+    }
+}
+
+/// 在 `App::ui` 顶部无条件轮询批量页所有原生文件对话框结果，防止切页签后丢帧。
+pub fn handle_file_dialogs(ui: &mut Ui<'_>, state: &mut BatchState, bus: &UiBus) {
+    if let Some(paths) = ui.file_dialog_result("batch-pick-files") {
+        let mut next = Vec::new();
+        extend_unique_paths(&mut next, paths.iter().map(|p| p.display().to_string()));
+        state.files = next;
+        state.status = i18n::tt(i18n::k::BATCH_STATUS_SELECTED).to_string();
+    }
+    if let Some(paths) = ui.file_dialog_result("batch-pick-folder")
+        && let Some(dir) = paths.first().cloned()
+    {
+        bus.spawn(move |bus| {
+            let (files, truncated) = collect_files_recursive(&dir);
+            bus.send(AppMsg::BatchFolderCollected { files, truncated });
+        });
+    }
+    if let Some(paths) = ui.file_dialog_result("batch-save-txt")
+        && let (Some(path), Some(outs)) = (paths.first(), &state.results)
+    {
+        let text = export_txt(outs);
+        match std::fs::write(path, text) {
+            Ok(()) => {
+                state.status = i18n::fill(i18n::tt(i18n::k::EXPORT_OK), path.display());
+            }
+            Err(e) => {
+                state.status = i18n::fill(i18n::tt(i18n::k::EXPORT_FAIL), e);
+            }
+        }
+    }
+    if let Some(paths) = ui.file_dialog_result("batch-save-md")
+        && let (Some(path), Some(outs)) = (paths.first(), &state.results)
+    {
+        let text = export_md(outs);
+        match std::fs::write(path, text) {
+            Ok(()) => {
+                state.status = i18n::fill(i18n::tt(i18n::k::EXPORT_OK), path.display());
+            }
+            Err(e) => {
+                state.status = i18n::fill(i18n::tt(i18n::k::EXPORT_FAIL), e);
+            }
+        }
+    }
+    if let Some(paths) = ui.file_dialog_result("batch-export-dual-pdf")
+        && let (Some(dir), Some(outs)) = (paths.first().cloned(), &state.results)
+    {
+        let ok_outs: Vec<BatchFileOut> = outs
+            .iter()
+            .filter(|o| o.error.is_none() && !o.page_pngs.is_empty())
+            .cloned()
+            .collect();
+        if !ok_outs.is_empty() {
+            bus.spawn(move |bus| {
+                let summary = export_dual_pdfs(&ok_outs, &dir);
+                bus.send(AppMsg::BatchDualPdfDone(summary));
+            });
+        }
+    }
+    if let Some(paths) = ui.file_dialog_result("batch-save-qr")
+        && let Some(path) = paths.first()
+    {
+        match &state.qr_png_bytes {
+            Some(bytes) => match std::fs::write(path, bytes) {
+                Ok(()) => {
+                    state.status = i18n::fill(i18n::tt(i18n::k::QR_SAVE_OK), path.display());
+                }
+                Err(e) => {
+                    state.status = i18n::fill(i18n::tt(i18n::k::QR_SAVE_FAIL), e);
+                }
+            },
+            None => {
+                state.status = i18n::tt(i18n::k::QR_SAVE_STALE).to_string();
+            }
         }
     }
 }
@@ -418,77 +528,6 @@ pub fn draw_batch_page(
         }
     }
 
-    // 2. 消费原生异步文件对话框结果（仅在关闭那一帧返回 Some）
-    if let Some(paths) = ui.file_dialog_result("batch-pick-files") {
-        let mut next = Vec::new();
-        extend_unique_paths(&mut next, paths.iter().map(|p| p.display().to_string()));
-        state.files = next;
-        state.status = i18n::tt(i18n::k::BATCH_STATUS_SELECTED).to_string();
-    }
-    if let Some(paths) = ui.file_dialog_result("batch-pick-folder") {
-        if let Some(dir) = paths.first().cloned() {
-            bus.spawn(move |bus| {
-                let (files, truncated) = collect_files_recursive(&dir);
-                bus.send(AppMsg::BatchFolderCollected { files, truncated });
-            });
-        }
-    }
-    if let Some(paths) = ui.file_dialog_result("batch-save-txt") {
-        if let (Some(path), Some(outs)) = (paths.first(), &state.results) {
-            let text = export_txt(outs);
-            match std::fs::write(path, text) {
-                Ok(()) => {
-                    state.status = i18n::fill(i18n::tt(i18n::k::EXPORT_OK), path.display());
-                }
-                Err(e) => {
-                    state.status = i18n::fill(i18n::tt(i18n::k::EXPORT_FAIL), e);
-                }
-            }
-        }
-    }
-    if let Some(paths) = ui.file_dialog_result("batch-save-md") {
-        if let (Some(path), Some(outs)) = (paths.first(), &state.results) {
-            let text = export_md(outs);
-            match std::fs::write(path, text) {
-                Ok(()) => {
-                    state.status = i18n::fill(i18n::tt(i18n::k::EXPORT_OK), path.display());
-                }
-                Err(e) => {
-                    state.status = i18n::fill(i18n::tt(i18n::k::EXPORT_FAIL), e);
-                }
-            }
-        }
-    }
-    if let Some(paths) = ui.file_dialog_result("batch-export-dual-pdf") {
-        if let (Some(dir), Some(outs)) = (paths.first().cloned(), &state.results) {
-            let ok_outs: Vec<BatchFileOut> =
-                outs.iter().filter(|o| o.error.is_none()).cloned().collect();
-            if !ok_outs.is_empty() {
-                bus.spawn(move |bus| {
-                    let summary = export_dual_pdfs(&ok_outs, &dir);
-                    bus.send(AppMsg::BatchDualPdfDone(summary));
-                });
-            }
-        }
-    }
-    if let Some(paths) = ui.file_dialog_result("batch-save-qr") {
-        if let Some(path) = paths.first() {
-            match &state.qr_png_bytes {
-                Some(bytes) => match std::fs::write(path, bytes) {
-                    Ok(()) => {
-                        state.status = i18n::fill(i18n::tt(i18n::k::QR_SAVE_OK), path.display());
-                    }
-                    Err(e) => {
-                        state.status = i18n::fill(i18n::tt(i18n::k::QR_SAVE_FAIL), e);
-                    }
-                },
-                None => {
-                    state.status = i18n::tt(i18n::k::QR_SAVE_STALE).to_string();
-                }
-            }
-        }
-    }
-
     let busy_v = *busy;
     let files_empty = state.files.is_empty();
     let results_some = state.results.is_some();
@@ -496,8 +535,14 @@ pub fn draw_batch_page(
         .results
         .as_ref()
         .is_some_and(|rs| rs.iter().any(|o| o.error.is_none()));
+    let has_dual_pdf = state
+        .results
+        .as_ref()
+        .is_some_and(|rs| rs.iter().any(|o| o.error.is_none() && !o.page_pngs.is_empty()));
     let btn_start = match (busy_v, state.progress) {
-        (true, Some((done, total))) => format!("识别中 {done}/{total}…"),
+        (true, Some((done, total))) => {
+            i18n::filln(t(i18n::k::BATCH_PROGRESS_RUNNING), &[&done, &total])
+        }
         (true, None) => t(i18n::k::BTN_RECOGNIZING).to_string(),
         _ => t(i18n::k::BATCH_START).to_string(),
     };
@@ -520,7 +565,7 @@ pub fn draw_batch_page(
             {
                 ui.show_file_dialog(
                     "batch-pick-files",
-                    FileDialog::open_files().filter("图片 / PDF", &BATCH_EXTS),
+                    FileDialog::open_files().filter(t(i18n::k::BATCH_FILTER_MEDIA), &BATCH_EXTS),
                 );
             }
             if ui
@@ -553,6 +598,7 @@ pub fn draw_batch_page(
             {
                 *busy = true;
                 state.results = None;
+                state.dual_pdf_evicted = false;
                 state.progress = Some((0, state.files.len()));
                 state.status = i18n::tt(i18n::k::BATCH_STATUS_RUNNING).to_string();
                 let fs = state.files.clone();
@@ -595,12 +641,14 @@ pub fn draw_batch_page(
                     );
                 }
             }
-            if ui
-                .button("导出双层 PDF")
-                .primary()
-                .disabled(busy_v || !has_ok)
-                .clicked()
-            {
+            let mut dual_btn = ui
+                .button(t(i18n::k::BATCH_DUAL_PDF))
+                .outline()
+                .disabled(busy_v || !has_dual_pdf);
+            if state.dual_pdf_evicted && has_ok && !has_dual_pdf {
+                dual_btn = dual_btn.tooltip(t(i18n::k::BATCH_DUAL_PDF_EVICTED_TIP));
+            }
+            if dual_btn.clicked() {
                 ui.show_file_dialog("batch-export-dual-pdf", FileDialog::open_folder());
             }
 
@@ -652,7 +700,8 @@ pub fn draw_batch_page(
                             {
                                 ui.show_file_dialog(
                                     "batch-pick-files",
-                                    FileDialog::open_files().filter("图片 / PDF", &BATCH_EXTS),
+                                    FileDialog::open_files()
+                                        .filter(t(i18n::k::BATCH_FILTER_MEDIA), &BATCH_EXTS),
                                 );
                             }
                             if ui
@@ -755,8 +804,14 @@ pub fn draw_batch_page(
             }
         }
 
-        // P2 #13：生成二维码折叠卡
+        // P2 #13：生成二维码折叠卡（重开主窗时若 bitmap 已被释放，按 PNG 字节懒解码）
         if state.qr_open {
+            if state.qr_bitmap.is_none()
+                && let Some(bytes) = &state.qr_png_bytes
+                && let Ok(bmp) = Bitmap::from_png(bytes)
+            {
+                state.qr_bitmap = Some(bmp);
+            }
             ui.card().w_fill().p(14).gap(10).children(|ui| {
                 ui.heading(t(i18n::k::BATCH_QR_TITLE));
                 ui.text(t(i18n::k::BATCH_QR_TEXT)).text_sm().muted();
@@ -766,12 +821,13 @@ pub fn draw_batch_page(
                     .w_fill();
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.text(t(i18n::k::BATCH_QR_SCALE)).text_sm().muted();
-                    ui.text_input(&mut state.qr_scale).w(80);
+                    let scale_submitted = ui.text_input(&mut state.qr_scale).w(80).submitted();
                     if ui
                         .button(t(i18n::k::BATCH_QR_GENERATE))
                         .primary()
                         .disabled(busy_v)
                         .clicked()
+                        || (scale_submitted && !busy_v)
                     {
                         let text = state.qr_text.clone();
                         if text.is_empty() {
@@ -825,8 +881,8 @@ pub fn draw_batch_page(
         state.status.clear();
         ui.toast(t(i18n::k::TOAST_CLEARED)).primary();
     }
-    if copy_all_outs {
-        if let Some(outs) = &state.results {
+    if copy_all_outs
+        && let Some(outs) = &state.results {
             match crate::copy_text(&export_txt(outs)) {
                 Ok(()) => {
                     ui.toast(t(i18n::k::BATCH_COPIED_TOAST)).success();
@@ -836,9 +892,8 @@ pub fn draw_batch_page(
                 }
             }
         }
-    }
-    if let Some(idx) = copy_item_idx {
-        if let Some(o) = state.results.as_ref().and_then(|rs| rs.get(idx)) {
+    if let Some(idx) = copy_item_idx
+        && let Some(o) = state.results.as_ref().and_then(|rs| rs.get(idx)) {
             match crate::copy_text(&o.all_text().join("\n")) {
                 Ok(()) => {
                     ui.toast(t(i18n::k::TOAST_COPIED)).success();
@@ -848,12 +903,10 @@ pub fn draw_batch_page(
                 }
             }
         }
-    }
-    if let Some(i) = remove_idx {
-        if i < state.files.len() {
+    if let Some(i) = remove_idx
+        && i < state.files.len() {
             state.files.remove(i);
         }
-    }
 }
 
 #[cfg(test)]
@@ -1099,5 +1152,36 @@ mod tests {
         );
         let pages2 = vec![vec![line("x", 0.0)]];
         assert_eq!(filter_ignored_lines(pages2.clone(), &[]), pages2);
+    }
+
+    #[test]
+    fn release_heavy_caches_for_tray_frees_pngs_and_keeps_text() {
+        let mut state = BatchState::default();
+        let line = UiLine {
+            text: "保留文本".into(),
+            score: "99%".into(),
+            box_px: None,
+        };
+        let raw_line = OcrLine {
+            text: "保留文本".into(),
+            score: 0.99,
+            r#box: [[0.0; 2]; 4],
+        };
+        state.results = Some(vec![BatchFileOut::ok(
+            "/tmp/a.pdf".into(),
+            vec![vec![line]],
+            vec![tiny_png(120), tiny_png(140)],
+            vec![vec![raw_line]],
+            vec!["https://example.com".into()],
+        )]);
+        let freed = state.release_heavy_caches_for_tray();
+        assert_eq!(freed, 2);
+        assert!(state.dual_pdf_evicted);
+        let out = &state.results.as_ref().unwrap()[0];
+        assert!(out.page_pngs.is_empty());
+        assert!(out.lines_full.is_empty());
+        assert_eq!(out.all_text(), vec!["保留文本"]);
+        assert_eq!(out.qr, vec!["https://example.com"]);
+        assert_eq!(state.release_heavy_caches_for_tray(), 0);
     }
 }

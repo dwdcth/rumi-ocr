@@ -333,6 +333,13 @@ pub struct TranslateState {
     catalog_rev: u64,
     installed_rev: u64,
     catalog_cache: Option<(u64, u64, Vec<CatalogRowView>)>,
+    opts_cache_key: Option<(String, bool, bool, bool)>,
+    from_opts: Vec<(String, String)>,
+    to_opts: Vec<(String, String)>,
+    engine_opts: Vec<(String, String)>,
+    layout_opts: Vec<(String, String)>,
+    src_chars: usize,
+    res_chars: usize,
     tr_settings: TranslateSettings,
 }
 
@@ -373,8 +380,59 @@ impl TranslateState {
             catalog_rev: 0,
             installed_rev: 0,
             catalog_cache: None,
+            opts_cache_key: None,
+            from_opts: Vec::new(),
+            to_opts: Vec::new(),
+            engine_opts: Vec::new(),
+            layout_opts: Vec::new(),
+            src_chars: 0,
+            res_chars: 0,
             tr_settings: st.clone(),
         }
+    }
+
+    pub fn recount_source(&mut self) {
+        self.src_chars = self.source.chars().count();
+    }
+
+    pub fn recount_result(&mut self) {
+        self.res_chars = self.result.chars().count();
+    }
+
+    fn ensure_option_caches(&mut self, lang_code: &str) {
+        let key = (
+            lang_code.to_string(),
+            engine_enabled(&self.tr_settings, "deepl"),
+            engine_enabled(&self.tr_settings, "deeplx"),
+            engine_enabled(&self.tr_settings, "openai"),
+        );
+        if self.opts_cache_key.as_ref() == Some(&key) {
+            return;
+        }
+        let t = |k: &'static str| i18n::ts(lang_code, k);
+        let mut from_opts =
+            Vec::with_capacity(1 + lang::UI_LANGS.len() + lang::UI_LANGS_MORE.len());
+        from_opts.push(("auto".to_string(), t(tr::FROM_AUTO).to_string()));
+        let mut to_opts = Vec::with_capacity(lang::UI_LANGS.len() + lang::UI_LANGS_MORE.len());
+        for &code in lang::UI_LANGS.iter().chain(lang::UI_LANGS_MORE.iter()) {
+            let item = (code.to_string(), lang::display(code));
+            from_opts.push(item.clone());
+            to_opts.push(item);
+        }
+        let engine_opts = ["offline", "google", "microsoft", "deepl", "deeplx", "openai"]
+            .into_iter()
+            .map(|k| (k.to_string(), engine_label(k, &self.tr_settings, lang_code)))
+            .collect();
+        let layout_opts = vec![
+            ("inline".into(), t(tr::SET_LAYOUT_INLINE).to_string()),
+            ("page".into(), t(tr::SET_LAYOUT_PAGE).to_string()),
+            ("only".into(), t(tr::SET_LAYOUT_ONLY).to_string()),
+        ];
+        self.from_opts = from_opts;
+        self.to_opts = to_opts;
+        self.engine_opts = engine_opts;
+        self.layout_opts = layout_opts;
+        self.opts_cache_key = Some(key);
     }
 
     pub fn sync_from_settings(&mut self, st: &TranslateSettings) {
@@ -387,6 +445,16 @@ impl TranslateState {
         self.installed = list;
         self.installed_rev = self.installed_rev.wrapping_add(1);
         self.catalog_cache = None;
+    }
+
+    /// 清理关窗后无需常驻的翻译页 UI 派生缓存（保留输入、译文与已装列表）。
+    pub fn clear_ui_caches(&mut self) {
+        self.catalog_cache = None;
+        self.opts_cache_key = None;
+        self.from_opts.clear();
+        self.to_opts.clear();
+        self.engine_opts.clear();
+        self.layout_opts.clear();
     }
 
     pub fn request_refresh_if_needed(&mut self, bus: &UiBus) {
@@ -405,6 +473,7 @@ impl TranslateState {
 
     pub fn prefill_and_maybe_run(&mut self, text: String, run: bool, bus: Option<&UiBus>) {
         self.source = text;
+        self.recount_source();
         self.copied_ok = false;
         if run && let Some(bus) = bus {
             self.start_translate(bus);
@@ -452,6 +521,7 @@ impl TranslateState {
         match result {
             Ok(out) => {
                 self.result = out;
+                self.recount_result();
                 self.elapsed = format!("{secs:.1} s");
             }
             Err(e) => {
@@ -733,46 +803,8 @@ impl TranslateState {
     }
 }
 
-/// 渲染 CPUI 翻译页。返回 `true` 表示用户点击了「去设置」。
-pub fn draw_translate_page(
-    ui: &mut Ui<'_>,
-    st: &mut TranslateState,
-    lang_code: &str,
-    bus: &UiBus,
-) -> bool {
-    let mut goto_settings = false;
-    let t = |k: &'static str| i18n::ts(lang_code, k);
-
-    // 消费拖拽进窗口的文档文件
-    let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
-    if !dropped.is_empty() && !st.running {
-        let valid_docs: Vec<PathBuf> = dropped
-            .into_iter()
-            .filter(|p| {
-                p.is_file()
-                    && p.extension().is_some_and(|ext| {
-                        doc_filter_extensions()
-                            .iter()
-                            .any(|x| ext.eq_ignore_ascii_case(x))
-                    })
-            })
-            .collect();
-        if valid_docs.is_empty() {
-            st.doc_err = Some(t(i18n::k::TR_DROP_BAD_EXT).to_string());
-        } else if valid_docs.len() == 1 {
-            let input = valid_docs[0].clone();
-            let out_name = default_doc_out(&input)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "translation.bilingual.md".to_string());
-            let dir = input.parent().map(Path::to_path_buf);
-            st.pending_single_doc = Some(input);
-            st.open_save_dialog = Some((out_name, dir));
-        } else {
-            st.start_doc_batch(valid_docs, bus);
-        }
-    }
-
+/// 在 `App::ui` 顶部无条件轮询翻译页所有原生文件对话框结果，防止切页签后丢帧。
+pub fn handle_file_dialogs(ui: &mut Ui<'_>, st: &mut TranslateState, bus: &UiBus) {
     // 消费上一帧触发的「保存单文档」请求
     if let Some((out_name, dir)) = st.open_save_dialog.take() {
         let mut dlg = FileDialog::save_file()
@@ -815,28 +847,50 @@ pub fn draw_translate_page(
     {
         st.start_import_path(pkg.clone(), bus);
     }
+}
 
-    let need_cfg = !engine_enabled(&st.tr_settings, &st.engine_sel);
+/// 渲染 CPUI 翻译页。返回 `true` 表示用户点击了「去设置」。
+pub fn draw_translate_page(
+    ui: &mut Ui<'_>,
+    st: &mut TranslateState,
+    lang_code: &str,
+    bus: &UiBus,
+) -> bool {
+    let mut goto_settings = false;
+    let t = |k: &'static str| i18n::ts(lang_code, k);
 
-    let mut from_opts: Vec<(String, String)> = Vec::with_capacity(1 + lang::UI_LANGS.len() + lang::UI_LANGS_MORE.len());
-    from_opts.push(("auto".to_string(), t(tr::FROM_AUTO).to_string()));
-    let mut to_opts: Vec<(String, String)> = Vec::with_capacity(lang::UI_LANGS.len() + lang::UI_LANGS_MORE.len());
-    for &code in lang::UI_LANGS.iter().chain(lang::UI_LANGS_MORE.iter()) {
-        let item = (code.to_string(), lang::display(code));
-        from_opts.push(item.clone());
-        to_opts.push(item);
+    // 消费拖拽进窗口的文档文件
+    let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
+    if !dropped.is_empty() && !st.running {
+        let valid_docs: Vec<PathBuf> = dropped
+            .into_iter()
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().is_some_and(|ext| {
+                        doc_filter_extensions()
+                            .iter()
+                            .any(|x| ext.eq_ignore_ascii_case(x))
+                    })
+            })
+            .collect();
+        if valid_docs.is_empty() {
+            st.doc_err = Some(t(i18n::k::TR_DROP_BAD_EXT).to_string());
+        } else if valid_docs.len() == 1 {
+            let input = valid_docs[0].clone();
+            let out_name = default_doc_out(&input)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "translation.bilingual.md".to_string());
+            let dir = input.parent().map(Path::to_path_buf);
+            st.pending_single_doc = Some(input);
+            st.open_save_dialog = Some((out_name, dir));
+        } else {
+            st.start_doc_batch(valid_docs, bus);
+        }
     }
 
-    let engine_opts: Vec<(String, String)> = ["offline", "google", "microsoft", "deepl", "deeplx", "openai"]
-        .into_iter()
-        .map(|k| (k.to_string(), engine_label(k, &st.tr_settings, lang_code)))
-        .collect();
-
-    let layout_opts: Vec<(String, String)> = vec![
-        ("inline".into(), t(tr::SET_LAYOUT_INLINE).to_string()),
-        ("page".into(), t(tr::SET_LAYOUT_PAGE).to_string()),
-        ("only".into(), t(tr::SET_LAYOUT_ONLY).to_string()),
-    ];
+    let need_cfg = !engine_enabled(&st.tr_settings, &st.engine_sel);
+    st.ensure_option_caches(lang_code);
 
     ui.column().w_fill().gap(12).children(|ui| {
         ui.title(t(tr::TITLE));
@@ -846,7 +900,7 @@ pub fn draw_translate_page(
             // 工具行：源 ⇄ 目标 + 引擎 + 布局 + 文档 + 翻译
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text(t(tr::FROM)).text_sm().muted();
-                if ui.select(&mut st.from_sel, &from_opts).w(130).changed() {
+                if ui.select(&mut st.from_sel, &st.from_opts).w(130).changed() {
                     let v = st.from_sel.clone();
                     let _ = settings::update(move |s| {
                         s.translate.last_from = v;
@@ -868,6 +922,7 @@ pub fn draw_translate_page(
                     st.from_sel = t0.clone();
                     st.to_sel = f0.clone();
                     std::mem::swap(&mut st.source, &mut st.result);
+                    std::mem::swap(&mut st.src_chars, &mut st.res_chars);
                     let _ = settings::update(move |s| {
                         s.translate.last_from = t0;
                         s.translate.last_to = f0;
@@ -876,7 +931,7 @@ pub fn draw_translate_page(
                 }
 
                 ui.text(t(tr::TO)).text_sm().muted();
-                if ui.select(&mut st.to_sel, &to_opts).w(130).changed() {
+                if ui.select(&mut st.to_sel, &st.to_opts).w(130).changed() {
                     let v = st.to_sel.clone();
                     let _ = settings::update(move |s| {
                         s.translate.last_to = v;
@@ -886,7 +941,7 @@ pub fn draw_translate_page(
 
                 ui.spacer();
                 ui.text(t(tr::ENGINE)).text_sm().muted();
-                if ui.select(&mut st.engine_sel, &engine_opts).w(200).changed() {
+                if ui.select(&mut st.engine_sel, &st.engine_opts).w(200).changed() {
                     let v = st.engine_sel.clone();
                     let _ = settings::update(move |s| {
                         s.translate.engine = v;
@@ -904,7 +959,7 @@ pub fn draw_translate_page(
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text(t(tr::SET_LAYOUT)).text_sm().muted();
                 if ui
-                    .select(&mut st.doc_layout, &layout_opts)
+                    .select(&mut st.doc_layout, &st.layout_opts)
                     .w(270)
                     .disabled(st.running)
                     .changed()
@@ -980,18 +1035,20 @@ pub fn draw_translate_page(
             // 宽屏双栏对照，窄屏上下堆叠
             let side_by_side = ui.window_size().0 >= 920.0;
             let text_rows = if side_by_side { 11 } else { 7 };
-            let src_chars = st.source.chars().count();
-            let res_chars = st.result.chars().count();
+            let src_chars = st.src_chars;
+            let res_chars = st.res_chars;
             let mut copy_clicked = false;
             let mut paste_clicked = false;
             let mut clear_clicked = false;
+            let mut source_changed = false;
             let copy_shortcut = !st.result.is_empty()
                 && ui.shortcut_pressed(cpui::Shortcut::command('c').shift());
 
             let draw_source = |ui: &mut Ui<'_>,
                                source: &mut String,
                                paste_clicked: &mut bool,
-                               clear_clicked: &mut bool| {
+                               clear_clicked: &mut bool,
+                               source_changed: &mut bool| {
                 ui.column().w_fill().gap(6).children(|ui| {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
                         ui.text(t(i18n::k::TR_SOURCE_LABEL))
@@ -1021,10 +1078,15 @@ pub fn draw_translate_page(
                             *clear_clicked = true;
                         }
                     });
-                    ui.textarea(source)
+                    if ui
+                        .textarea(source)
                         .placeholder(t(tr::SOURCE_PH))
                         .multiline(text_rows)
-                        .w_fill();
+                        .w_fill()
+                        .changed()
+                    {
+                        *source_changed = true;
+                    }
                 });
             };
 
@@ -1072,7 +1134,13 @@ pub fn draw_translate_page(
 
             if side_by_side {
                 ui.row().w_fill().gap(12).children(|ui| {
-                    draw_source(ui, &mut st.source, &mut paste_clicked, &mut clear_clicked);
+                    draw_source(
+                        ui,
+                        &mut st.source,
+                        &mut paste_clicked,
+                        &mut clear_clicked,
+                        &mut source_changed,
+                    );
                     draw_result(
                         ui,
                         &mut st.result,
@@ -1082,7 +1150,13 @@ pub fn draw_translate_page(
                     );
                 });
             } else {
-                draw_source(ui, &mut st.source, &mut paste_clicked, &mut clear_clicked);
+                draw_source(
+                    ui,
+                    &mut st.source,
+                    &mut paste_clicked,
+                    &mut clear_clicked,
+                    &mut source_changed,
+                );
                 draw_result(
                     ui,
                     &mut st.result,
@@ -1092,18 +1166,23 @@ pub fn draw_translate_page(
                 );
             }
 
-            if paste_clicked {
-                if let Some(txt) = ui.clipboard_text().or_else(|| {
+            if source_changed {
+                st.recount_source();
+            }
+            if paste_clicked
+                && let Some(txt) = ui.clipboard_text().or_else(|| {
                     crate::clipboard().ok().and_then(|mut c| c.get_text().ok())
                 }) {
                     st.source = txt;
+                    st.recount_source();
                     st.result_err = None;
                     st.copied_ok = false;
                 }
-            }
             if clear_clicked {
                 st.source.clear();
                 st.result.clear();
+                st.src_chars = 0;
+                st.res_chars = 0;
                 st.elapsed.clear();
                 st.result_err = None;
                 st.copied_ok = false;
@@ -1161,7 +1240,7 @@ pub fn draw_translate_page(
                 {
                     ui.show_file_dialog(
                         "tr-model-import",
-                        FileDialog::open_file().filter("Argos 语言包", &["argosmodel"]),
+                        FileDialog::open_file().filter(t(i18n::k::TR_FILTER_ARGOS), &["argosmodel"]),
                     );
                 }
             });
@@ -1288,13 +1367,12 @@ pub fn draw_translate_page(
                         let cache_valid = st.catalog_cache.as_ref().is_some_and(|(cr, ir, _)| {
                             *cr == st.catalog_rev && *ir == st.installed_rev
                         });
-                        if !cache_valid {
-                            if let CatalogState::Loaded(entries) = &st.catalog {
+                        if !cache_valid
+                            && let CatalogState::Loaded(entries) = &st.catalog {
                                 let built = catalog_rows(entries, &st.installed);
                                 st.catalog_cache =
                                     Some((st.catalog_rev, st.installed_rev, built));
                             }
-                        }
                         let mut dl_entry: Option<CatalogEntry> = None;
                         if let Some((_, _, rows)) = st.catalog_cache.as_mut() {
                             for r in rows.iter_mut() {
@@ -1390,9 +1468,11 @@ mod tests {
         assert!(!engine_enabled(&st, "openai"));
         assert!(!engine_enabled(&st, "garbage"));
 
-        let mut s2 = TranslateSettings::default();
-        s2.deepl_api_key = "key".into();
-        s2.openai_base_url = "http://127.0.0.1:8000/v1".into();
+        let mut s2 = TranslateSettings {
+            deepl_api_key: "key".into(),
+            openai_base_url: "http://127.0.0.1:8000/v1".into(),
+            ..Default::default()
+        };
         assert!(engine_enabled(&s2, "deepl"));
         assert!(engine_enabled(&s2, "openai"));
         s2.deeplx_url = String::new();

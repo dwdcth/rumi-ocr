@@ -35,12 +35,44 @@ impl UiBus {
     }
 
     /// 在后台 std 线程执行任务（闭包拿到克隆后的 `UiBus` 自行回传进度与结果）。
+    ///
+    /// 内置 `catch_unwind`：若后台线程意外 panic，记录日志并投递
+    /// [`AppMsg::BackgroundPanicked`] 复位主线程 busy/loading 状态，避免界面永久卡死。
     pub fn spawn<F>(&self, f: F)
     where
         F: FnOnce(UiBus) + Send + 'static,
     {
-        let bus = self.clone();
-        std::thread::spawn(move || f(bus));
+        let bus_work = self.clone();
+        let bus_err = self.clone();
+        std::thread::spawn(move || {
+            run_guarded(
+                move || f(bus_work),
+                move |msg| {
+                    crate::logger::err("bus", format!("[bus] 后台任务 panic: {msg}"));
+                    bus_err.send(AppMsg::BackgroundPanicked(msg));
+                },
+            );
+        });
+    }
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+fn run_guarded<F, E>(f: F, on_panic: E)
+where
+    F: FnOnce(),
+    E: FnOnce(String),
+{
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        on_panic(panic_payload_message(payload));
     }
 }
 
@@ -79,6 +111,7 @@ pub enum AppMsg {
     HistoryFullLoaded {
         at: u64,
         frame: Option<Frame>,
+        silent: bool,
     },
     AreaCropDone(Result<(), String>),
 
@@ -141,4 +174,50 @@ pub enum AppMsg {
     },
     TranslateImportDone(Result<String, String>),
     TranslateCatalogFetched(Result<Vec<rumi_translate::download::CatalogEntry>, String>),
+
+    // ── 系统启动 / 桌面集成 / 内存释放 ──
+    AutostartUpdated {
+        enabled: bool,
+        result: Result<(), String>,
+    },
+    #[cfg(not(target_os = "macos"))]
+    DesktopShortcutUpdated {
+        enabled: bool,
+        result: Result<(), String>,
+    },
+    MemoryReleased {
+        translate_models: usize,
+        formula_unloaded: bool,
+    },
+    BackgroundPanicked(String),
+    LogReadyForCopy(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_guarded_catches_panic_and_extracts_message() {
+        let mut got = None;
+        run_guarded(
+            || panic!("boom str"),
+            |m| got = Some(m),
+        );
+        assert_eq!(got.as_deref(), Some("boom str"));
+
+        let mut got2 = None;
+        run_guarded(
+            || panic!("{}", String::from("boom owned")),
+            |m| got2 = Some(m),
+        );
+        assert_eq!(got2.as_deref(), Some("boom owned"));
+
+        let mut got3 = None;
+        run_guarded(
+            || std::panic::panic_any(42_u32),
+            |m| got3 = Some(m),
+        );
+        assert_eq!(got3.as_deref(), Some("unknown panic"));
+    }
 }

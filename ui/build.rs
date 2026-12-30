@@ -57,8 +57,5 @@ fn compile_rc(rc_path: &Path, res_path: &Path) -> bool {
             return true;
         }
     }
-    if try_cmd("rc.exe", &["/nologo", &format!("/fo{res}"), &rc]) {
-        return true;
-    }
-    false
+    try_cmd("rc.exe", &["/nologo", &format!("/fo{res}"), &rc])
 }

@@ -36,7 +36,7 @@ fn picker_window_options_for(
     is_macos: bool,
     macos_area: Option<Rect>,
 ) -> Options {
-    let base = Options::new("Rumi OCR Picker")
+    let base = Options::new(crate::platform::picker_display_name())
         .app_id(crate::tray::APP_ID)
         .decorations(false)
         .appearance(appearance)
@@ -176,8 +176,8 @@ pub fn draw_picker_ui(ui: &mut Ui<'_>, state: &mut PickerState) -> PickerAction 
                         (py - img_rect.y).clamp(0.0, img_rect.h),
                     )
                 });
-                if resp.pressed() {
-                    if let Some(p) = local_ptr {
+                if resp.pressed()
+                    && let Some(p) = local_ptr {
                         if state.drag_start.is_none() {
                             state.drag_start = Some(p);
                             state.drag_cur = p;
@@ -189,9 +189,8 @@ pub fn draw_picker_ui(ui: &mut Ui<'_>, state: &mut PickerState) -> PickerAction 
                             state.bump();
                         }
                     }
-                }
-                if resp.released() {
-                    if let Some(start) = state.drag_start.take() {
+                if resp.released()
+                    && let Some(start) = state.drag_start.take() {
                         let end = local_ptr.unwrap_or(state.drag_cur);
                         state.drag_cur = end;
                         let rect = (start.0 as f64, start.1 as f64, end.0 as f64, end.1 as f64);
@@ -206,7 +205,6 @@ pub fn draw_picker_ui(ui: &mut Ui<'_>, state: &mut PickerState) -> PickerAction 
                         };
                         state.bump();
                     }
-                }
             }
         }
     });
@@ -236,8 +234,8 @@ pub fn paint_picker(state: &mut PickerState, frame: &mut PaintFrame<'_>, rect: R
                 .scaled_cache
                 .as_ref()
                 .is_some_and(|(g, cw, ch, _)| *g == state.frame_gen && *cw == dst_w && *ch == dst_h);
-            if !valid {
-                if let Some(view) =
+            if !valid
+                && let Some(view) =
                     image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(img.width, img.height, &img.rgba)
                 {
                     let resized = image::imageops::resize(
@@ -248,7 +246,6 @@ pub fn paint_picker(state: &mut PickerState, frame: &mut PaintFrame<'_>, rect: R
                     );
                     state.scaled_cache = Some((state.frame_gen, dst_w, dst_h, resized.into_raw()));
                 }
-            }
             if let Some((_, cw, ch, buf)) = &state.scaled_cache {
                 frame.pixels_scaled(img_rect, *cw, *ch, buf, img_rect);
             } else {
@@ -369,7 +366,7 @@ pub fn draw_window_picker_dialog(
             } else if state.windows.is_empty() {
                 ui.text(i18n::tt(i18n::k::WINPICK_EMPTY)).muted();
             } else {
-                ui.scroll().h(320).w(460).children(|ui| {
+                ui.scroll().h(320).w_fill().children(|ui| {
                     ui.column().w_fill().gap(4).children(|ui| {
                         for w in &state.windows {
                             ui.key(w.id, |ui| {
@@ -424,7 +421,7 @@ mod tests {
         let themes = (Theme::light(), Theme::dark());
         let opts = picker_window_options_for(
             Appearance::Dark,
-            themes.clone(),
+            themes,
             true,
             Some(Rect::new(0.0, 25.0, 1512.0, 910.0)),
         );
@@ -436,7 +433,7 @@ mod tests {
         assert_eq!(opts.size, (1512.0, 910.0));
 
         for fallback in [None, Some(Rect::new(0.0, 0.0, 10.0, 10.0))] {
-            let opts = picker_window_options_for(Appearance::Light, themes.clone(), true, fallback);
+            let opts = picker_window_options_for(Appearance::Light, themes, true, fallback);
             assert!(!opts.fullscreen);
             assert!(opts.centered);
             assert_eq!(opts.position, None);

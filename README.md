@@ -1,6 +1,6 @@
 <div align="center">
 
-# Rumi OCR
+# 如米识图（Rumi OCR）
 
 **免费、开源、跨平台的离线截图 OCR 文字识别工具**
 
@@ -41,8 +41,8 @@ Rust 复刻自 [Umi-OCR](https://github.com/hiroi-sora/Umi-OCR)，兼容 Umi 插
   （识别 / 批量 / 翻译 / 插件 / 设置 5 标签页）；API 默认监听 `127.0.0.1:1224`，兼容 Umi 子集并扩展翻译端点
   `/api/translate`、`/api/translate/doc`、`/api/translate/doc_upload`、`/api/translate/models`、
   `/api/translate/models/install`、`/api/translate/models/remove`、`/api/settings`
-- **多语言界面**：简体中文 / English，词条外置 JSON，易于补充翻译
-- **深浅双主题** + 无边框自定义标题栏（最大化 / 最小化 / 关闭行为可配置）
+- **多语言界面**：简体中文显示「如米识图」/ English 显示「Rumi OCR」，词条外置 JSON，易于补充翻译
+- **深浅双主题 & 轻量托盘驻留**：关闭窗口到托盘后自动销毁渲染器、清理派生图像/批量页面缓存，并后台卸载离线翻译、公式版面模型与插件子进程释放内存（保留基础 PP-OCRv6 热驻留保障 Alt+Q 秒开）；支持三平台开机自启、静默启动（`--background` / `--show`）与 Linux/Windows 桌面快捷方式
 - **运行日志**：文件落盘 + 设置页查看 / 复制 / 导出，排障不求人
 
 | 平台 | 截图后端 | 状态 |
@@ -93,7 +93,8 @@ cargo run -p rumi-translate -- --engine google --to zh "text" # 在线翻译
 2. 结果区逐行可编辑、逐行复制 / 全部复制；点**行首数字**在预览图上定位该行
 3. 预览图上拖选 = 裁剪复制；编辑"忽略区域"拖红框可永久防水印
 4. 设置页：主题 / 语言 / 热键 / 端口 / 关闭按钮行为（**最小化到托盘**默认 / 直接退出）、
-   通知 / 提示音 / 忽略规则；出问题可在**日志**卡片查看 / 导出运行日志发给开发者
+   开机自启 / 静默启动 / 桌面快捷方式（Linux & Windows）、通知 / 提示音 / 忽略规则；
+   出问题可在**日志**卡片查看 / 导出运行日志发给开发者
 
 ## 🔌 插件
 

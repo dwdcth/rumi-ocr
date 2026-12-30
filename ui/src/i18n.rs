@@ -23,11 +23,10 @@
 /// en* 走英文表（缺词回退 zh）；其余语言一律中文。
 /// 未知 key 原样返回（方便发现漏配），故返回值生命周期跟随 key。
 pub fn t<'a>(lang: &str, key: &'a str) -> &'a str {
-    if lang.starts_with("en") {
-        if let Some(s) = en(key) {
+    if lang.starts_with("en")
+        && let Some(s) = en(key) {
             return s;
         }
-    }
     zh(key)
 }
 
@@ -75,6 +74,10 @@ pub fn tt(key: &'static str) -> &'static str {
 
 /// 词条 key 常量（rsx 里引用，避免手写字符串打错）
 pub mod k {
+    // 应用显示名
+    pub const APP_NAME: &str = "app.name";
+    pub const APP_PICKER_TITLE: &str = "app.picker_title";
+
     // 导航 / 页题
     pub const NAV_RECOGNIZE: &str = "nav.recognize";
     pub const NAV_BATCH: &str = "nav.batch";
@@ -455,6 +458,88 @@ pub mod k {
     pub const SET_ENG_OK: &str = "settings.eng_ok";
     pub const SET_ENG_WARN: &str = "settings.eng_warn";
     pub const SET_ENG_BAD: &str = "settings.eng_bad";
+
+    // ── 系统启动与桌面集成 ──
+    pub const SET_SEC_SYSTEM: &str = "settings.sec_system";
+    pub const SET_LAUNCH_AT_LOGIN: &str = "set.launch_at_login";
+    pub const SET_LAUNCH_AT_LOGIN_HINT: &str = "set.launch_at_login_hint";
+    pub const SET_LAUNCH_MINIMIZED: &str = "set.launch_minimized";
+    pub const SET_LAUNCH_MINIMIZED_HINT: &str = "set.launch_minimized_hint";
+    pub const SET_DESKTOP_SHORTCUT: &str = "set.desktop_shortcut";
+    pub const SET_DESKTOP_SHORTCUT_HINT: &str = "set.desktop_shortcut_hint";
+    pub const SET_TRAY_MEM_HINT: &str = "set.tray_mem_hint";
+    pub const MAIN_RESULTS_COUNT: &str = "main.results_count";
+    pub const MAIN_RESULTS_COLS: &str = "main.results_cols";
+    pub const ERR_CROP_BUF: &str = "err.crop_buf";
+    pub const ERR_CROP_EMPTY: &str = "err.crop_empty";
+    pub const ERR_BUSY_WAIT: &str = "err.busy_wait";
+    pub const ERR_BG_PANIC: &str = "err.bg_panic";
+    pub const ERR_BUS_UNAVAILABLE: &str = "err.bus_unavailable";
+    pub const BATCH_DUAL_PDF_EVICTED_TIP: &str = "batch.dual_pdf_evicted_tip";
+    pub const SET_IGNORE_PLACEHOLDER: &str = "set.ignore_placeholder";
+    pub const HELP_HK_SETTINGS: &str = "help.hk_settings";
+    pub const SYS_ERR_EXE_PATH: &str = "sys.err_exe_path";
+    pub const SYS_ERR_INVALID_PATH: &str = "sys.err_invalid_path";
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    pub const SYS_ERR_LOCATE_DIR: &str = "sys.err_locate_dir";
+    #[cfg_attr(not(any(unix, test)), allow(dead_code))]
+    pub const SYS_ERR_AUTOSTART_IO: &str = "sys.err_autostart_io";
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub const SYS_ERR_SHORTCUT_IO: &str = "sys.err_shortcut_io";
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub const SYS_ERR_CMD_EXEC: &str = "sys.err_cmd_exec";
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    pub const SYS_ERR_CMD_STATUS: &str = "sys.err_cmd_status";
+    #[cfg_attr(any(target_os = "linux", target_os = "macos", windows), allow(dead_code))]
+    pub const SYS_ERR_UNSUPPORTED: &str = "sys.err_unsupported";
+    pub const SET_LAYOUT_SAVE_FAIL: &str = "set.layout_save_fail";
+    pub const IGNORE_SAVE_FAIL: &str = "ignore.save_fail";
+    pub const SYS_AUTOSTART_OK: &str = "sys.autostart_ok";
+    pub const SYS_SHORTCUT_OK: &str = "sys.shortcut_ok";
+    pub const SYS_SHORTCUT_REMOVED: &str = "sys.shortcut_removed";
+
+    // ── 全局热键状态 ──
+    pub const HOTKEY_DESC: &str = "hotkey.desc";
+    pub const HOTKEY_INIT: &str = "hotkey.init";
+    pub const HOTKEY_UNAVAILABLE: &str = "hotkey.unavailable";
+    pub const HOTKEY_INVALID: &str = "hotkey.invalid";
+    pub const HOTKEY_UNSUPPORTED: &str = "hotkey.unsupported";
+    pub const HOTKEY_OK_WAYLAND: &str = "hotkey.ok_wayland";
+    pub const HOTKEY_OK: &str = "hotkey.ok";
+    pub const HOTKEY_REG_FAIL: &str = "hotkey.reg_fail";
+    pub const HOTKEY_REJECTED: &str = "hotkey.rejected";
+
+    // ── 批量 / 翻译补齐 ──
+    pub const BATCH_DUAL_PDF: &str = "batch.dual_pdf";
+    pub const BATCH_PROGRESS_RUNNING: &str = "batch.progress_running";
+    pub const BATCH_FILTER_MEDIA: &str = "batch.filter_media";
+    pub const BATCH_DUAL_PDF_SUMMARY: &str = "batch.dual_pdf_summary";
+    pub const TR_FILTER_ARGOS: &str = "translate.filter_argos";
+
+    // ── 插件页 ──
+    pub const PLUGINS_TITLE: &str = "plugins.title";
+    pub const PLUGINS_CURRENT_ENGINE: &str = "plugins.current_engine";
+    pub const PLUGINS_WORKER_PID: &str = "plugins.worker_pid";
+    pub const PLUGINS_REFRESH: &str = "plugins.refresh";
+    pub const PLUGINS_REFRESHED: &str = "plugins.refreshed";
+    pub const PLUGINS_EMPTY_TITLE: &str = "plugins.empty_title";
+    pub const PLUGINS_EMPTY_DESC: &str = "plugins.empty_desc";
+    pub const PLUGINS_GLOBAL_HEAD: &str = "plugins.global_head";
+    pub const PLUGINS_LOCAL_HEAD: &str = "plugins.local_head";
+    pub const PLUGINS_GLOBAL_EMPTY: &str = "plugins.global_empty";
+    pub const PLUGINS_LOCAL_EMPTY: &str = "plugins.local_empty";
+    pub const PLUGINS_SAVE_CFG: &str = "plugins.save_cfg";
+    pub const PLUGINS_SWITCH_TO: &str = "plugins.switch_to";
+    pub const PLUGINS_SWITCH_NATIVE: &str = "plugins.switch_native";
+    pub const PLUGINS_HINT_INIT: &str = "plugins.hint_init";
+    pub const PLUGINS_LOADING: &str = "plugins.loading";
+    pub const PLUGINS_LOADED: &str = "plugins.loaded";
+    pub const PLUGINS_SWITCHING: &str = "plugins.switching";
+    pub const PLUGINS_SWITCHED: &str = "plugins.switched";
+    pub const PLUGINS_SWITCH_FAIL: &str = "plugins.switch_fail";
+    pub const PLUGINS_NATIVE_OK: &str = "plugins.native_ok";
+    pub const PLUGINS_SAVED: &str = "plugins.saved";
+    pub const PLUGINS_SAVED_TOAST: &str = "plugins.saved_toast";
 }
 
 // ── 词条表：JSON 资源文件（ui/assets/i18n/），编译期嵌入 ────────────────────
@@ -480,7 +565,7 @@ static EN: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
 });
 
 /// 基准中文表：未知 key 原样返回（方便发现漏配，语义同旧 match 版）
-fn zh<'a>(key: &'a str) -> &'a str {
+fn zh(key: &str) -> &str {
     ZH.get(key).map(|s| s.as_str()).unwrap_or(key)
 }
 
@@ -674,12 +759,50 @@ mod tests {
             k::SET_UNSAVED, k::SET_CONFIG_FILE, k::SET_LOG_FILE,
             k::SET_HOTKEY_HINT, k::SET_PORT_HINT, k::SET_LANG_HINT,
             k::SET_ENG_OK, k::SET_ENG_WARN, k::SET_ENG_BAD,
+            k::APP_NAME, k::APP_PICKER_TITLE,
+            k::SET_SEC_SYSTEM, k::SET_LAUNCH_AT_LOGIN, k::SET_LAUNCH_AT_LOGIN_HINT,
+            k::SET_LAUNCH_MINIMIZED, k::SET_LAUNCH_MINIMIZED_HINT,
+            k::SET_DESKTOP_SHORTCUT, k::SET_DESKTOP_SHORTCUT_HINT,
+            k::SET_TRAY_MEM_HINT, k::SET_LAYOUT_SAVE_FAIL, k::IGNORE_SAVE_FAIL,
+            k::SYS_AUTOSTART_OK, k::SYS_SHORTCUT_OK, k::SYS_SHORTCUT_REMOVED,
+            k::HOTKEY_DESC, k::HOTKEY_INIT, k::HOTKEY_UNAVAILABLE,
+            k::HOTKEY_INVALID, k::HOTKEY_UNSUPPORTED, k::HOTKEY_OK_WAYLAND,
+            k::HOTKEY_OK, k::HOTKEY_REG_FAIL, k::HOTKEY_REJECTED,
+            k::BATCH_DUAL_PDF, k::BATCH_PROGRESS_RUNNING, k::BATCH_FILTER_MEDIA,
+            k::BATCH_DUAL_PDF_SUMMARY, k::TR_FILTER_ARGOS,
+            k::PLUGINS_TITLE, k::PLUGINS_CURRENT_ENGINE, k::PLUGINS_WORKER_PID,
+            k::PLUGINS_REFRESH, k::PLUGINS_REFRESHED, k::PLUGINS_EMPTY_TITLE,
+            k::PLUGINS_EMPTY_DESC, k::PLUGINS_GLOBAL_HEAD, k::PLUGINS_LOCAL_HEAD,
+            k::PLUGINS_GLOBAL_EMPTY, k::PLUGINS_LOCAL_EMPTY, k::PLUGINS_SAVE_CFG,
+            k::PLUGINS_SWITCH_TO, k::PLUGINS_SWITCH_NATIVE, k::PLUGINS_HINT_INIT,
+            k::PLUGINS_LOADING, k::PLUGINS_LOADED, k::PLUGINS_SWITCHING,
+            k::PLUGINS_SWITCHED, k::PLUGINS_SWITCH_FAIL, k::PLUGINS_NATIVE_OK,
+            k::PLUGINS_SAVED, k::PLUGINS_SAVED_TOAST,
+            k::MAIN_RESULTS_COUNT, k::MAIN_RESULTS_COLS,
+            k::ERR_CROP_BUF, k::ERR_CROP_EMPTY, k::ERR_BUSY_WAIT,
+            k::ERR_BG_PANIC, k::ERR_BUS_UNAVAILABLE,
+            k::BATCH_DUAL_PDF_EVICTED_TIP, k::SET_IGNORE_PLACEHOLDER,
+            k::HELP_HK_SETTINGS,
+            k::SYS_ERR_EXE_PATH, k::SYS_ERR_INVALID_PATH, k::SYS_ERR_LOCATE_DIR,
+            k::SYS_ERR_AUTOSTART_IO, k::SYS_ERR_SHORTCUT_IO,
+            k::SYS_ERR_CMD_EXEC, k::SYS_ERR_CMD_STATUS, k::SYS_ERR_UNSUPPORTED,
         ] {
             let z = zh(key);
             assert_ne!(z, key, "zh 表缺词：{key}");
             assert!(!z.is_empty(), "zh 表空词：{key}");
             let e = en(key).unwrap_or_else(|| panic!("en 表缺词：{key}"));
             assert!(!e.is_empty(), "en 表空词：{key}");
+        }
+        for key in [
+            k::MAIN_RESULTS_COUNT, k::MAIN_RESULTS_COLS,
+            k::ERR_BG_PANIC, k::SYS_ERR_EXE_PATH,
+            k::SYS_ERR_AUTOSTART_IO, k::SYS_ERR_SHORTCUT_IO,
+            k::SYS_ERR_CMD_EXEC, k::SYS_ERR_CMD_STATUS,
+        ] {
+            let z = fill(zh(key), "X");
+            assert!(z.contains('X') && !z.contains("{p}") && !z.contains("{n}"), "zh 占位符异常：{key} -> {z}");
+            let e = fill(en(key).unwrap(), "X");
+            assert!(e.contains('X') && !e.contains("{p}") && !e.contains("{n}"), "en 占位符异常：{key} -> {e}");
         }
     }
 }

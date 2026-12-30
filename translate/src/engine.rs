@@ -429,6 +429,18 @@ impl OfflineEngine {
         inner.models.remove(key).is_some()
     }
 
+    /// 卸载全部已加载离线翻译模型并清空路由缓存；正在翻译中的调用持有
+    /// [`Arc`] 不受影响。返回本次卸载的模型数量。
+    pub fn unload_all(&self) -> usize {
+        let mut inner = self.inner_lock();
+        let n = inner.models.len();
+        if n > 0 {
+            inner.models.clear();
+            inner.routes.clear();
+        }
+        n
+    }
+
     /// 取内部状态（锁中毒时取回内部数据继续用）。
     fn inner_lock(&self) -> std::sync::MutexGuard<'_, EngineStateInner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
@@ -841,6 +853,8 @@ mod tests {
         let eng = OfflineEngine::new(dir.path().to_path_buf(), Compute::Int8);
         // 没载入过的 key：摘除返回 false（幂等口径，UI 先 unload 再 remove 不用预判）
         assert!(!eng.unload_key("nllb_600m"));
+        assert_eq!(eng.unload_all(), 0);
+        assert_eq!(eng.unload_all(), 0);
     }
 
     #[test]

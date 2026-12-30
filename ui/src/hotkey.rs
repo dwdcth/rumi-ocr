@@ -16,14 +16,55 @@ const MODIFIERS: &[&str] = &[
     "alt", "ctrl", "control", "shift", "super", "meta", "cmd", "command", "option",
 ];
 
-const SHORTCUT_DESC: &str = "Rumi OCR: 区域截图识别";
-
 /// 热键状态行色调（页脚 Badge 显示用）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusTone {
     Ok,
     Warn,
     Bad,
+}
+
+/// 结构化热键状态，使切语言时底栏热键徽章即时本地化。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HotkeyStatus {
+    Init,
+    Unavailable(String),
+    Invalid(String),
+    Unsupported(String),
+    RegisteredWayland(String),
+    Registered(String),
+    RegFailed { hotkey: String, err: String },
+    Rejected(String),
+}
+
+impl HotkeyStatus {
+    fn tone(&self) -> StatusTone {
+        match self {
+            HotkeyStatus::Init => StatusTone::Warn,
+            HotkeyStatus::RegisteredWayland(_) | HotkeyStatus::Registered(_) => StatusTone::Ok,
+            _ => StatusTone::Bad,
+        }
+    }
+
+    fn format_for(&self, lang: &str) -> String {
+        use crate::i18n::{self, k};
+        match self {
+            HotkeyStatus::Init => i18n::ts(lang, k::HOTKEY_INIT).to_string(),
+            HotkeyStatus::Unavailable(e) => i18n::fill(i18n::ts(lang, k::HOTKEY_UNAVAILABLE), e),
+            HotkeyStatus::Invalid(e) => i18n::fill(i18n::ts(lang, k::HOTKEY_INVALID), e),
+            HotkeyStatus::Unsupported(hk) => i18n::fill(i18n::ts(lang, k::HOTKEY_UNSUPPORTED), hk),
+            HotkeyStatus::RegisteredWayland(sc) => {
+                i18n::fill(i18n::ts(lang, k::HOTKEY_OK_WAYLAND), sc)
+            }
+            HotkeyStatus::Registered(sc) => i18n::fill(i18n::ts(lang, k::HOTKEY_OK), sc),
+            HotkeyStatus::RegFailed { hotkey, err } => {
+                i18n::filln(i18n::ts(lang, k::HOTKEY_REG_FAIL), &[hotkey, err])
+            }
+            HotkeyStatus::Rejected(sc) => {
+                i18n::filln(i18n::ts(lang, k::HOTKEY_REJECTED), &[sc, &crate::tray::APP_ID])
+            }
+        }
+    }
 }
 
 /// 校验配置串（规则：`+` 分段；末段为主键，其余为修饰键白名单）。
@@ -101,7 +142,7 @@ pub fn parse_shortcut(raw: &str) -> Option<Shortcut> {
 pub struct HotkeyManager {
     backend: Option<GlobalShortcuts>,
     active: Option<Shortcut>,
-    status: (StatusTone, String),
+    status: HotkeyStatus,
 }
 
 impl HotkeyManager {
@@ -112,26 +153,26 @@ impl HotkeyManager {
                 Some(s)
             }
             Err(e) => {
-                let msg = format!("全局热键不可用：{e}，可用托盘菜单触发");
-                crate::logger::err("hotkey", format!("[hotkey] {msg}"));
+                let status = HotkeyStatus::Unavailable(e.to_string());
+                crate::logger::err("hotkey", format!("[hotkey] {}", status.format_for("zh_CN")));
                 return Self {
                     backend: None,
                     active: None,
-                    status: (StatusTone::Bad, msg),
+                    status,
                 };
             }
         };
         let mut mgr = Self {
             backend,
             active: None,
-            status: (StatusTone::Warn, "全局热键初始化中…".into()),
+            status: HotkeyStatus::Init,
         };
         mgr.register_hotkey(hotkey);
         mgr
     }
 
-    pub fn status(&self) -> (StatusTone, &str) {
-        (self.status.0, &self.status.1)
+    pub fn status_for(&self, lang: &str) -> (StatusTone, String) {
+        (self.status.tone(), self.status.format_for(lang))
     }
 
     /// 切换 / 重绑热键（设置页保存后调用，即时生效）。
@@ -147,37 +188,35 @@ impl HotkeyManager {
 
     fn register_hotkey(&mut self, hotkey: &str) {
         if let Err(e) = validate(hotkey) {
-            self.status = (StatusTone::Bad, format!("热键配置无效（{e}），可用托盘菜单触发"));
+            self.status = HotkeyStatus::Invalid(e);
             return;
         }
         let Some(shortcut) = parse_shortcut(hotkey) else {
-            self.status = (
-                StatusTone::Bad,
-                format!("热键 {hotkey} 暂不被 CPUI 快捷键格式支持，可用托盘菜单触发"),
-            );
+            self.status = HotkeyStatus::Unsupported(hotkey.to_string());
             return;
         };
         let Some(backend) = &self.backend else {
             return;
         };
-        match backend.register(shortcut, SHORTCUT_DESC) {
+        let desc = crate::i18n::tt(crate::i18n::k::HOTKEY_DESC);
+        match backend.register(shortcut, desc) {
             Ok(()) => {
                 self.active = Some(shortcut);
                 let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-                if is_wayland {
-                    self.status = (
-                        StatusTone::Ok,
-                        format!("全局热键 {shortcut} 已注册（Wayland Portal）"),
-                    );
+                self.status = if is_wayland {
+                    HotkeyStatus::RegisteredWayland(shortcut.to_string())
                 } else {
-                    self.status = (StatusTone::Ok, format!("全局热键 {shortcut} 已生效"));
-                }
+                    HotkeyStatus::Registered(shortcut.to_string())
+                };
                 crate::logger::info("hotkey", format!("[hotkey] 已请求注册 {shortcut}"));
             }
             Err(e) => {
-                let msg = format!("热键 {hotkey} 注册失败（{e}），可用托盘菜单触发");
-                self.status = (StatusTone::Bad, msg.clone());
-                crate::logger::err("hotkey", format!("[hotkey] {msg}"));
+                let status = HotkeyStatus::RegFailed {
+                    hotkey: hotkey.to_string(),
+                    err: e.to_string(),
+                };
+                crate::logger::err("hotkey", format!("[hotkey] {}", status.format_for("zh_CN")));
+                self.status = status;
             }
         }
     }
@@ -190,12 +229,9 @@ impl HotkeyManager {
         let events: Vec<ShortcutEvent> = backend.events().collect();
         for ev in &events {
             if let ShortcutEvent::Rejected(sc) = ev {
-                let msg = format!(
-                    "热键 {sc} 被桌面拒绝（需 ~/.local/share/applications/{}.desktop 并在弹窗中允许）",
-                    crate::tray::APP_ID
-                );
-                self.status = (StatusTone::Bad, msg.clone());
-                crate::logger::err("hotkey", format!("[hotkey] {msg}"));
+                let status = HotkeyStatus::Rejected(sc.to_string());
+                crate::logger::err("hotkey", format!("[hotkey] {}", status.format_for("zh_CN")));
+                self.status = status;
                 if self.active == Some(*sc) {
                     self.active = None;
                 }

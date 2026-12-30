@@ -181,7 +181,7 @@ impl OcrEngine {
 
     /// 取引擎锁；未构建则当场构建（模型下载发生在这里）。
     fn lock_engine(&self) -> Result<MutexGuard<'_, Option<OAROCR>>, OcrError> {
-        let mut guard = self.inner.lock().map_err(|_| OcrError::Poisoned)?;
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if guard.is_none() {
             ensure_ort_loaded()?;
             // 探针同款：pp-ocrv6 small（~/.oar 缓存对应的就是 small 三件套）
@@ -194,6 +194,18 @@ impl OcrEngine {
     /// [`OcrEngine::recognize_structured`]）。幂等、可重试。
     pub fn warmup_structured(&self) -> Result<(), OcrError> {
         self.lock_structured().map(|_| ())
+    }
+
+    /// 卸载重型公式/版面结构化管线（PP-DocLayout-S + PP-FormulaNet-S）。
+    ///
+    /// 使用非阻塞 `try_lock()`，若后台识别正占用引擎则安全跳过并返回 `false`；
+    /// 刻意保留基础文字 `PP-OCRv6` 热驻留以保障全局热键截图即时响应。
+    pub fn unload_structured(&self) -> bool {
+        match self.structured.try_lock() {
+            Ok(mut guard) => guard.take().is_some(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().take().is_some(),
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        }
     }
 
     /// 结构化识别（公式模式）：一帧 → 带 LaTeX 的行。
@@ -215,7 +227,7 @@ impl OcrEngine {
 
     /// 取公式引擎锁；未构建则当场构建（重模型下载发生在这里）。
     fn lock_structured(&self) -> Result<MutexGuard<'_, Option<OARStructure>>, OcrError> {
-        let mut guard = self.structured.lock().map_err(|_| OcrError::Poisoned)?;
+        let mut guard = self.structured.lock().unwrap_or_else(|p| p.into_inner());
         if guard.is_none() {
             ensure_ort_loaded()?;
             // 最小结构化管线：版面 + 文字 + 公式，不带表格四件套
@@ -963,5 +975,19 @@ mod tests {
             batches,
             vec![(0, all[0].dimensions()), (1, all[1].dimensions())]
         );
+    }
+
+    #[test]
+    fn unload_structured_is_idempotent_and_nonblocking() {
+        let eng = OcrEngine {
+            inner: Mutex::new(None),
+            structured: Mutex::new(None),
+        };
+        assert!(!eng.unload_structured());
+
+        let guard = eng.structured.lock().unwrap();
+        assert!(!eng.unload_structured(), "持锁时应非阻塞返回 false");
+        drop(guard);
+        assert!(!eng.unload_structured());
     }
 }

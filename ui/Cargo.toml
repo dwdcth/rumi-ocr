@@ -45,3 +45,9 @@ regex = "1"
 rodio = { version = "0.20", default-features = false }
 # 运行日志时间戳（本地时区 %Y-%m-%d %H:%M:%S）；已在依赖树，声明直用零成本
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"

@@ -9,6 +9,7 @@ use cpui::{IconName, Ui};
 use rumi_core::RumiBackend;
 
 use crate::bus::{AppMsg, UiBus};
+use crate::i18n::{self, k};
 use crate::settings;
 
 pub use rumi_core::plugins::{FieldKind, FieldView, PluginInfoView, parse_schema};
@@ -123,7 +124,7 @@ impl PluginsState {
             return;
         }
         self.loading = Some(want.clone());
-        *page_status = format!("读取 {want} 的 info / 配置 schema …");
+        *page_status = i18n::fill(i18n::tt(k::PLUGINS_LOADING), &want);
         let dir = plugin_dir_of(&want);
         bus.spawn(move |bus| {
             let result = fetch_info_blocking(&dir);
@@ -142,7 +143,7 @@ impl PluginsState {
         }
         match result {
             Ok(info) => {
-                *page_status = format!("✅ 已读取 {}（组：{}）", info.name, info.group);
+                *page_status = i18n::filln(i18n::tt(k::PLUGINS_LOADED), &[&info.name, &info.group]);
                 cache_schema(info.clone());
                 let saved = settings::get()
                     .plugins
@@ -170,17 +171,18 @@ fn scan_plugin_names() -> Vec<String> {
 fn draw_field_list(
     ui: &mut Ui<'_>,
     scope: &str,
+    lang: &str,
     fields: &[FieldView],
     values: &mut BTreeMap<String, String>,
+    submit_save: &mut bool,
 ) {
     if fields.is_empty() {
-        ui.text(if scope == "global" {
-            "（无全局选项）"
+        let key = if scope == "global" {
+            k::PLUGINS_GLOBAL_EMPTY
         } else {
-            "（无会话选项）"
-        })
-        .text_sm()
-        .muted();
+            k::PLUGINS_LOCAL_EMPTY
+        };
+        ui.text(i18n::ts(lang, key)).text_sm().muted();
         return;
     }
     for field in fields {
@@ -201,11 +203,17 @@ fn draw_field_list(
                     FieldKind::Select { options, .. } => {
                         ui.select(&mut val, options).w(240).changed()
                     }
-                    FieldKind::Text { .. } => ui
-                        .text_input(&mut val)
-                        .placeholder(&field.key)
-                        .w(240)
-                        .changed(),
+                    FieldKind::Text { .. } => {
+                        let resp = ui
+                            .text_input(&mut val)
+                            .placeholder(&field.key)
+                            .w(240)
+                            .response();
+                        if resp.submitted() {
+                            *submit_save = true;
+                        }
+                        resp.changed()
+                    }
                 };
                 if changed {
                     values.insert(field.key.clone(), val);
@@ -221,27 +229,31 @@ pub fn draw_plugins_page(
     page_status: &mut String,
     engine_text: &mut String,
     bus: &UiBus,
+    lang: &str,
 ) {
+    let t = |key: &'static str| i18n::ts(lang, key);
     let pid = active_worker_pid();
     let mut picked_idx: Option<usize> = None;
 
     ui.column().w_fill().gap(12).children(|ui| {
         ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.title("插件 / 引擎切换");
-            ui.badge(format!("当前引擎 {engine_text}"));
+            ui.title(t(k::PLUGINS_TITLE));
+            ui.badge(i18n::fill(t(k::PLUGINS_CURRENT_ENGINE), engine_text.as_str()));
             if let Some(p) = pid {
-                ui.text(format!("worker pid: {p}")).text_sm().muted();
+                ui.text(i18n::fill(t(k::PLUGINS_WORKER_PID), p))
+                    .text_sm()
+                    .muted();
             }
             ui.spacer();
             if ui
-                .button("刷新列表")
+                .button(t(k::PLUGINS_REFRESH))
                 .icon(IconName::Refresh)
                 .small()
                 .outline()
                 .clicked()
             {
                 state.refresh_list();
-                *page_status = "已刷新插件列表".into();
+                *page_status = t(k::PLUGINS_REFRESHED).into();
                 state.request_load_if_needed(bus, page_status);
             }
         });
@@ -250,9 +262,9 @@ pub fn draw_plugins_page(
 
         if state.names.is_empty() {
             ui.card().w_fill().p(32).gap(6).children(|ui| {
-                ui.empty("没有可用插件")
+                ui.empty(t(k::PLUGINS_EMPTY_TITLE))
                     .icon(IconName::Package)
-                    .description("plugins/ 下没有插件。把 Umi 插件目录（含 __init__.py）放进来后点「刷新列表」。");
+                    .description(t(k::PLUGINS_EMPTY_DESC));
             });
         } else {
             ui.flow().w_fill().gap(8).children(|ui| {
@@ -276,17 +288,31 @@ pub fn draw_plugins_page(
         if !state.loaded.is_empty() {
             let mut save_plugin_cfg = false;
             ui.card().w_fill().p(14).gap(10).children(|ui| {
-                ui.heading(format!("{} · 全局选项（global_options）", state.loaded));
-                draw_field_list(ui, "global", &state.fields_g, &mut state.form_g);
+                ui.heading(i18n::fill(t(k::PLUGINS_GLOBAL_HEAD), &state.loaded));
+                draw_field_list(
+                    ui,
+                    "global",
+                    lang,
+                    &state.fields_g,
+                    &mut state.form_g,
+                    &mut save_plugin_cfg,
+                );
 
                 ui.separator();
-                ui.heading(format!("{} · 会话选项（local_options）", state.loaded));
-                draw_field_list(ui, "local", &state.fields_l, &mut state.form_l);
+                ui.heading(i18n::fill(t(k::PLUGINS_LOCAL_HEAD), &state.loaded));
+                draw_field_list(
+                    ui,
+                    "local",
+                    lang,
+                    &state.fields_l,
+                    &mut state.form_l,
+                    &mut save_plugin_cfg,
+                );
 
                 ui.separator();
                 ui.row().w_fill().gap(8).children(|ui| {
                     if ui
-                        .button("保存配置")
+                        .button(t(k::PLUGINS_SAVE_CFG))
                         .icon(IconName::Save)
                         .outline()
                         .tooltip(crate::shortcut_label("S"))
@@ -295,14 +321,12 @@ pub fn draw_plugins_page(
                         save_plugin_cfg = true;
                     }
 
-                    if ui.button("切换为此插件引擎").primary().clicked() {
+                    if ui.button(t(k::PLUGINS_SWITCH_TO)).primary().clicked() {
                         let name = state.loaded.clone();
                         let g = state.form_g.clone();
                         let l = state.form_l.clone();
                         let cached = cached_schema();
-                        *page_status = format!(
-                            "切换到插件引擎 {name}：保存 options → 启动 worker → init → start …"
-                        );
+                        *page_status = i18n::fill(t(k::PLUGINS_SWITCHING), &name);
                         bus.spawn(move |bus| {
                             let result = (|| {
                                 settings::update(|st| {
@@ -329,7 +353,7 @@ pub fn draw_plugins_page(
                     }
 
                     if ui
-                        .button("切回 native 引擎")
+                        .button(t(k::PLUGINS_SWITCH_NATIVE))
                         .outline()
                         .disabled(engine_text.as_str() == settings::ENGINE_NATIVE)
                         .clicked()
@@ -341,7 +365,7 @@ pub fn draw_plugins_page(
                             Ok(()) => {
                                 drop_worker();
                                 *engine_text = settings::ENGINE_NATIVE.into();
-                                *page_status = "✅ 已切回 native 引擎".into();
+                                *page_status = t(k::PLUGINS_NATIVE_OK).into();
                             }
                             Err(e) => *page_status = format!("❌ {e}"),
                         }
@@ -360,8 +384,8 @@ pub fn draw_plugins_page(
                     Ok(())
                 }) {
                     Ok(()) => {
-                        *page_status = format!("✅ 已保存 {name} 的配置");
-                        ui.toast(format!("已保存 {name} 的配置")).success();
+                        *page_status = i18n::fill(t(k::PLUGINS_SAVED), &name);
+                        ui.toast(i18n::fill(t(k::PLUGINS_SAVED_TOAST), &name)).success();
                     }
                     Err(e) => *page_status = format!("❌ {e}"),
                 }

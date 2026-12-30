@@ -105,6 +105,10 @@ impl RumiBackend {
         self.structured_warm.store(true, Ordering::Relaxed);
     }
 
+    pub fn clear_structured_warm(&self) {
+        self.structured_warm.store(false, Ordering::Relaxed);
+    }
+
     // ── 插件管理 ─────────────────────────────────────────────────────────────
 
     pub fn list_plugins(&self) -> Vec<String> {
@@ -543,6 +547,10 @@ mod tests {
         assert!(be.load_settings().formula_mode);
         let qr = be.make_qr_png("hello-backend", 6).unwrap();
         assert!(be.scan_qr_bytes(&qr).unwrap().iter().any(|t| t == "hello-backend"));
+        be.mark_structured_warm();
+        assert!(be.structured_warm());
+        be.clear_structured_warm();
+        assert!(!be.structured_warm());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

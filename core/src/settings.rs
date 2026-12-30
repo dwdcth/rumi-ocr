@@ -18,6 +18,9 @@ pub const DEFAULT_THEME: &str = "light";
 pub const DEFAULT_FRAMELESS: bool = false;
 pub const DEFAULT_CLOSE_TO_TRAY: bool = true;
 pub const DEFAULT_HIDE_ON_CAPTURE: bool = true;
+pub const DEFAULT_LAUNCH_AT_LOGIN: bool = false;
+pub const DEFAULT_LAUNCH_MINIMIZED: bool = false;
+pub const DEFAULT_DESKTOP_SHORTCUT: bool = false;
 pub const DEFAULT_PICKER_MODE: &str = "auto";
 pub const DEFAULT_LAYOUT: &str = "by_line";
 pub const ENGINE_NATIVE: &str = "native";
@@ -65,7 +68,7 @@ pub struct WindowState {
 }
 
 /// 单个插件的持久化 options（键 → 字符串值）。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PluginOptions {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub global: BTreeMap<String, String>,
@@ -73,10 +76,46 @@ pub struct PluginOptions {
     pub local: BTreeMap<String, String>,
 }
 
+fn is_secret_key(k: &str) -> bool {
+    let lower = k.to_ascii_lowercase();
+    ["key", "token", "secret", "password", "pwd", "auth", "cookie"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
+struct RedactedMap<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedMap<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut m = f.debug_map();
+        for (k, v) in self.0 {
+            if is_secret_key(k) {
+                m.entry(k, &redact_secret(v));
+            } else {
+                m.entry(k, v);
+            }
+        }
+        m.finish()
+    }
+}
+
+impl std::fmt::Debug for PluginOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginOptions")
+            .field("global", &RedactedMap(&self.global))
+            .field("local", &RedactedMap(&self.local))
+            .finish()
+    }
+}
+
 /// 类型别名保留供外部文档引用。
 pub type AppConfigCompat = Settings;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+fn redact_secret(s: &str) -> &'static str {
+    if s.is_empty() { "" } else { "***" }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub hotkey: String,
@@ -100,14 +139,47 @@ pub struct Settings {
     pub frameless: bool,
     pub close_to_tray: bool,
     pub hide_on_capture: bool,
+    pub launch_at_login: bool,
+    pub launch_minimized: bool,
+    pub desktop_shortcut: bool,
     pub picker_mode: String,
     /// 翻译配置（旧 config.toml 无 [translate] 段时整段落默认值）
     #[serde(default)]
     pub translate: TranslateSettings,
 }
 
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("hotkey", &self.hotkey)
+            .field("engine", &self.engine)
+            .field("http_port", &self.http_port)
+            .field("token", &redact_secret(&self.token))
+            .field("lang", &self.lang)
+            .field("theme", &self.theme)
+            .field("plugins", &self.plugins)
+            .field("window", &self.window)
+            .field("layout", &self.layout)
+            .field("ignore_rules", &self.ignore_rules)
+            .field("ignore_regions", &self.ignore_regions)
+            .field("notify", &self.notify)
+            .field("hotkey_paused", &self.hotkey_paused)
+            .field("formula_mode", &self.formula_mode)
+            .field("sound", &self.sound)
+            .field("frameless", &self.frameless)
+            .field("close_to_tray", &self.close_to_tray)
+            .field("hide_on_capture", &self.hide_on_capture)
+            .field("launch_at_login", &self.launch_at_login)
+            .field("launch_minimized", &self.launch_minimized)
+            .field("desktop_shortcut", &self.desktop_shortcut)
+            .field("picker_mode", &self.picker_mode)
+            .field("translate", &self.translate)
+            .finish()
+    }
+}
+
 /// 翻译设置（与 `rumi-translate` 解耦的纯 serde 结构）。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TranslateSettings {
     /// 翻译引擎："offline" | "google" | "microsoft" | "deepl" | "deeplx" | "openai"
@@ -141,6 +213,30 @@ pub struct TranslateSettings {
     pub mirror_hf: String,
     /// GitHub 镜像前缀（空串 = 内置默认）
     pub mirror_github: String,
+}
+
+impl std::fmt::Debug for TranslateSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranslateSettings")
+            .field("engine", &self.engine)
+            .field("compute", &self.compute)
+            .field("polish", &self.polish)
+            .field("auto_ocr", &self.auto_ocr)
+            .field("deepl_api_key", &redact_secret(&self.deepl_api_key))
+            .field("deepl_pro", &self.deepl_pro)
+            .field("deeplx_url", &self.deeplx_url)
+            .field("openai_base_url", &self.openai_base_url)
+            .field("openai_api_key", &redact_secret(&self.openai_api_key))
+            .field("openai_model", &self.openai_model)
+            .field("last_from", &self.last_from)
+            .field("last_to", &self.last_to)
+            .field("doc_layout", &self.doc_layout)
+            .field("glossary", &self.glossary)
+            .field("mirror_argos", &self.mirror_argos)
+            .field("mirror_hf", &self.mirror_hf)
+            .field("mirror_github", &self.mirror_github)
+            .finish()
+    }
 }
 
 impl Default for TranslateSettings {
@@ -188,6 +284,9 @@ impl Default for Settings {
             frameless: DEFAULT_FRAMELESS,
             close_to_tray: DEFAULT_CLOSE_TO_TRAY,
             hide_on_capture: DEFAULT_HIDE_ON_CAPTURE,
+            launch_at_login: DEFAULT_LAUNCH_AT_LOGIN,
+            launch_minimized: DEFAULT_LAUNCH_MINIMIZED,
+            desktop_shortcut: DEFAULT_DESKTOP_SHORTCUT,
             picker_mode: DEFAULT_PICKER_MODE.into(),
             translate: TranslateSettings::default(),
         }
@@ -265,6 +364,9 @@ struct CompatSettings {
     frameless: Option<bool>,
     close_to_tray: Option<bool>,
     hide_on_capture: Option<bool>,
+    launch_at_login: Option<bool>,
+    launch_minimized: Option<bool>,
+    desktop_shortcut: Option<bool>,
     picker_mode: Option<String>,
     translate: Option<TranslateSettings>,
 }
@@ -366,6 +468,15 @@ impl From<CompatSettings> for Settings {
         if let Some(v) = c.hide_on_capture {
             s.hide_on_capture = v;
         }
+        if let Some(v) = c.launch_at_login {
+            s.launch_at_login = v;
+        }
+        if let Some(v) = c.launch_minimized {
+            s.launch_minimized = v;
+        }
+        if let Some(v) = c.desktop_shortcut {
+            s.desktop_shortcut = v;
+        }
         if let Some(v) = c.picker_mode {
             s.picker_mode = v;
         }
@@ -421,6 +532,11 @@ pub fn save_to(path: &Path, s: &Settings) -> Result<(), String> {
     let body = toml::to_string_pretty(s).map_err(|e| format!("配置序列化：{e}"))?;
     let tmp = path.with_extension("toml.tmp");
     std::fs::write(&tmp, body).map_err(|e| format!("写 {}：{e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
     std::fs::rename(&tmp, path).map_err(|e| format!("rename 配置文件：{e}"))
 }
 
@@ -639,5 +755,82 @@ key = "abc"
             v = push_ignore_region(v, [i as f32 / 100.0, 0.0, 0.5, 0.5]).unwrap();
         }
         assert!(push_ignore_region(v, [0.9, 0.9, 1.0, 1.0]).is_err());
+    }
+
+    #[test]
+    fn debug_redacts_secrets_and_keeps_empty() {
+        let mut s = Settings::default();
+        let empty_dbg = format!("{s:?}");
+        assert!(empty_dbg.contains("token: \"\""), "{empty_dbg}");
+        assert!(empty_dbg.contains("deepl_api_key: \"\""), "{empty_dbg}");
+        assert!(empty_dbg.contains("openai_api_key: \"\""), "{empty_dbg}");
+
+        s.token = "tok-super-secret".into();
+        s.translate.deepl_api_key = "deepl-secret".into();
+        s.translate.openai_api_key = "sk-openai-secret".into();
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("tok-super-secret"), "{dbg}");
+        assert!(!dbg.contains("deepl-secret"), "{dbg}");
+        assert!(!dbg.contains("sk-openai-secret"), "{dbg}");
+        assert!(dbg.contains("token: \"***\""), "{dbg}");
+        assert!(dbg.contains("deepl_api_key: \"***\""), "{dbg}");
+        assert!(dbg.contains("openai_api_key: \"***\""), "{dbg}");
+    }
+
+    #[test]
+    fn plugin_options_debug_redacts_secret_keys() {
+        let mut po = PluginOptions::default();
+        po.global.insert("api_key".into(), "sk-1".into());
+        po.global.insert("auth_token".into(), "tok-xyz".into());
+        po.global.insert("empty_secret".into(), String::new());
+        po.local.insert("password".into(), "pw-123".into());
+        po.local.insert("lang".into(), "ch".into());
+
+        let mut s = Settings::default();
+        s.plugins.insert("demo".into(), po);
+
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("sk-1"), "{dbg}");
+        assert!(!dbg.contains("tok-xyz"), "{dbg}");
+        assert!(!dbg.contains("pw-123"), "{dbg}");
+        assert!(dbg.contains("\"api_key\": \"***\""), "{dbg}");
+        assert!(dbg.contains("\"auth_token\": \"***\""), "{dbg}");
+        assert!(dbg.contains("\"empty_secret\": \"\""), "{dbg}");
+        assert!(dbg.contains("\"password\": \"***\""), "{dbg}");
+        assert!(dbg.contains("\"lang\": \"ch\""), "{dbg}");
+    }
+
+    #[test]
+    fn startup_flags_default_false_and_compat_with_legacy_toml() {
+        let d = Settings::default();
+        assert!(!d.launch_at_login);
+        assert!(!d.launch_minimized);
+        assert!(!d.desktop_shortcut);
+
+        let dir = test_dir("rumi-core-cfg-startup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "hotkey = \"alt+q\"\nhttp_port = 1224\n").unwrap();
+        let (legacy, warn) = load_from(&path);
+        assert!(warn.is_none());
+        assert!(!legacy.launch_at_login);
+        assert!(!legacy.launch_minimized);
+        assert!(!legacy.desktop_shortcut);
+
+        let mut updated = legacy;
+        updated.launch_at_login = true;
+        updated.launch_minimized = true;
+        updated.desktop_shortcut = true;
+        save_to(&path, &updated).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let (rt, warn2) = load_from(&path);
+        assert!(warn2.is_none());
+        assert!(rt.launch_at_login && rt.launch_minimized && rt.desktop_shortcut);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

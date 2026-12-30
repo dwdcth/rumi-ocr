@@ -5656,6 +5656,8 @@ dependencies = [
  "dirs 6.0.0",
  "futures",
  "image",
+ "libc",
+ "objc2 0.6.5",
  "plugins-worker",
  "regex",
  "rodio",

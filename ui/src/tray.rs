@@ -11,7 +11,7 @@ use cpui::Waker;
 use cpui_desktop::{Error, Tray, TrayItem, TrayMenu};
 
 /// 应用桌面标识（与 `~/.local/share/applications/rumi-ocr.desktop` 对齐）。
-pub const APP_ID: &str = "rumi-ocr";
+pub const APP_ID: &str = crate::platform::APP_ID;
 
 /// 托盘菜单项 ID（`TrayEvent::Menu(id)` 匹配用）。
 pub const ID_SHOW: &str = "rumi-show";
@@ -43,13 +43,14 @@ pub fn build_menu(hotkey: &str, hotkey_paused: bool) -> TrayMenu {
 pub fn create(waker: Waker, hotkey: &str, hotkey_paused: bool) -> Result<Tray, Error> {
     let tray = Tray::new(APP_ID, &crate::icon::tray_bitmap())?;
     tray.wake_with(waker);
-    tray.set_tooltip("Rumi OCR");
+    tray.set_tooltip(crate::platform::app_display_name());
     tray.set_menu(&build_menu(hotkey, hotkey_paused));
     Ok(tray)
 }
 
-/// 语言 / 热键提示 / 暂停态变化时刷新托盘菜单（Linux DBusMenu 按 revision 原地通知面板）。
+/// 语言 / 热键提示 / 暂停态变化时刷新托盘菜单与 Tooltip（Linux DBusMenu 按 revision 原地通知面板）。
 pub fn refresh(tray: &Tray, hotkey: &str, hotkey_paused: bool) {
+    tray.set_tooltip(crate::platform::app_display_name());
     tray.set_menu(&build_menu(hotkey, hotkey_paused));
 }
 

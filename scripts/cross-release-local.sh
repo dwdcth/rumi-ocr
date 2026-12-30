@@ -226,6 +226,14 @@ info_plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <dict>
 \t<key>CFBundleDevelopmentRegion</key>
 \t<string>zh_CN</string>
+\t<key>CFBundleLocalizations</key>
+\t<array>
+\t\t<string>zh_CN</string>
+\t\t<string>zh-Hans</string>
+\t\t<string>en</string>
+\t</array>
+\t<key>LSHasLocalizedDisplayName</key>
+\t<true/>
 \t<key>CFBundleName</key>
 \t<string>Rumi OCR</string>
 \t<key>CFBundleDisplayName</key>
@@ -255,16 +263,27 @@ info_plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 \t<key>NSSupportsAutomaticGraphicsSwitching</key>
 \t<true/>
 \t<key>NSScreenCaptureUsageDescription</key>
-\t<string>Rumi OCR 需要屏幕录制权限以进行全屏、区域和窗口截图识别。</string>
+\t<string>如米识图（Rumi OCR）需要屏幕录制权限以进行全屏、区域和窗口截图识别。</string>
 </dict>
 </plist>
 """
+
+zh_strings = '''"CFBundleDisplayName" = "如米识图";
+"CFBundleName" = "如米识图";
+"NSScreenCaptureUsageDescription" = "如米识图需要屏幕录制权限以进行全屏、区域和窗口截图识别。";
+'''
+
+en_strings = '''"CFBundleDisplayName" = "Rumi OCR";
+"CFBundleName" = "Rumi OCR";
+"NSScreenCaptureUsageDescription" = "Rumi OCR needs Screen Recording permission for full-screen, region, and window capture OCR.";
+'''
 
 if os.path.exists(work):
     shutil.rmtree(work)
 stage = os.path.join(work, "stage")
 verify_dir = os.path.join(work, "verify")
-app_contents = os.path.join(stage, "Rumi OCR.app", "Contents")
+app_dir = os.path.join(stage, "Rumi OCR.app")
+app_contents = os.path.join(app_dir, "Contents")
 macos_dir = os.path.join(app_contents, "MacOS")
 lib_dir = os.path.join(macos_dir, "lib")
 res_dir = os.path.join(app_contents, "Resources")
@@ -277,9 +296,24 @@ with open(os.path.join(app_contents, "PkgInfo"), "wb") as f:
     f.write(b"APPL????")
 shutil.copy2(icns_src, os.path.join(res_dir, "AppIcon.icns"))
 
+for lproj, content in (
+    ("zh-Hans.lproj", zh_strings),
+    ("zh_CN.lproj", zh_strings),
+    ("en.lproj", en_strings),
+):
+    lproj_dir = os.path.join(res_dir, lproj)
+    os.makedirs(lproj_dir, exist_ok=True)
+    with open(os.path.join(lproj_dir, "InfoPlist.strings"), "w", encoding="utf-16") as f:
+        f.write(content)
+
+# 同目录临时文件 + chmod 755 + os.replace 原子换新 inode（避免 SMB 挂载下旧 AMFI/vnode 缓存）
+tmp_bin = os.path.join(macos_dir, f".rumi-ui.tmp.{os.getpid()}")
+if os.path.exists(tmp_bin):
+    os.remove(tmp_bin)
+shutil.copy2(bin_src, tmp_bin)
+os.chmod(tmp_bin, 0o755)
+os.replace(tmp_bin, os.path.join(macos_dir, "rumi-ui"))
 bin_dst = os.path.join(macos_dir, "rumi-ui")
-shutil.copy2(bin_src, bin_dst)
-os.chmod(bin_dst, 0o755)
 
 ort_name = f"libonnxruntime.{ort_ver}.dylib"
 ort_dst = os.path.join(lib_dir, ort_name)
@@ -290,6 +324,9 @@ os.symlink(ort_name, os.path.join(lib_dir, "libonnxruntime.dylib"))
 omp_dst = os.path.join(lib_dir, "libomp.dylib")
 shutil.copy2(omp_src, omp_dst)
 os.chmod(omp_dst, 0o755)
+
+for d in (app_dir, app_contents, macos_dir, res_dir):
+    os.utime(d, None)
 
 os.symlink("/Applications", os.path.join(stage, "Applications"))
 
@@ -357,6 +394,16 @@ v_icns = os.path.join(v_contents, "Resources", "AppIcon.icns")
 assert sha256(bin_src) == sha256(v_bin)
 assert sha256(icns_src) == sha256(v_icns)
 assert stat.S_IMODE(os.lstat(v_bin).st_mode) == 0o755
+for lproj, expected in (
+    ("zh-Hans.lproj", "如米识图"),
+    ("zh_CN.lproj", "如米识图"),
+    ("en.lproj", "Rumi OCR"),
+):
+    sp = os.path.join(v_contents, "Resources", lproj, "InfoPlist.strings")
+    assert os.path.isfile(sp), f"missing {sp}"
+    with open(sp, encoding="utf-8") as f:
+        text = f.read()
+    assert f'"CFBundleDisplayName" = "{expected}"' in text, f"unexpected {sp}: {text}"
 assert os.path.islink(os.path.join(v_root, "Applications"))
 assert os.readlink(os.path.join(v_contents, "MacOS", "lib", "libonnxruntime.dylib")) == ort_name
 with open(hfs_path, "rb") as f:

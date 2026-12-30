@@ -2,7 +2,8 @@
 Version=1.0
 Type=Application
 Name=Rumi OCR
-Name[zh_CN]=Rumi OCR 识别
+Name[zh_CN]=如米识图
+Name[zh]=如米识图
 GenericName=OCR Application
 GenericName[zh_CN]=截图识别应用
 Comment=Cross-platform screenshot OCR (Umi-OCR clone)

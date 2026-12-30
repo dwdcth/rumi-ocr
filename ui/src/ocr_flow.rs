@@ -24,8 +24,12 @@ pub use rumi_core::pipeline::{ProcKind, frame_to_png, layout_key, parse_layout};
 /// 历史记录上限（P1 #7）
 pub const HISTORY_CAP: usize = 50;
 
-/// 缩略图最长边（历史条目内存占用控制）
+/// 缩略图最长边（PNG 缩略图测试基准）
+#[cfg(test)]
 pub const THUMB_MAX_EDGE: u32 = 480;
+
+/// 内存历史列表缩略图最长边（2× HiDPI 下 28px 清晰显示，50 条内存占用从 ~46MB 降至 ~3MB）
+pub const HISTORY_THUMB_MAX_EDGE: u32 = 128;
 
 /// 抓帧前隐藏/关闭主窗后留给合成器卸窗的时间
 const PICKER_HIDE_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
@@ -231,7 +235,7 @@ pub fn prune_history_dir(dir: &Path, cap: usize) -> usize {
     let mut unparsed: Vec<PathBuf> = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
-        if !p.is_file() || p.extension().map_or(true, |e| !e.eq_ignore_ascii_case("png")) {
+        if !p.is_file() || p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("png")) {
             continue;
         }
         match parse_hist_name(&p) {
@@ -275,7 +279,7 @@ pub fn thumb_png_of(png: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((out, w, h))
 }
 
-/// 内存 RGBA 帧直出缩略图 `cpui::Bitmap`（免 PNG 编解码往返）。
+/// 内存 RGBA 帧直出缩略图 `cpui::Bitmap`（免 PNG 编解码往返，最长边钳到 [`HISTORY_THUMB_MAX_EDGE`]）。
 pub fn thumb_bitmap_from_frame(frame: &Frame) -> Option<cpui::Bitmap> {
     let view = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
         frame.width,
@@ -284,10 +288,10 @@ pub fn thumb_bitmap_from_frame(frame: &Frame) -> Option<cpui::Bitmap> {
     )?;
     let (w, h) = (frame.width, frame.height);
     let long_edge = w.max(h);
-    if long_edge <= THUMB_MAX_EDGE {
+    if long_edge <= HISTORY_THUMB_MAX_EDGE {
         cpui::Bitmap::from_rgba(w, h, frame.rgba.clone())
     } else {
-        let scale = THUMB_MAX_EDGE as f64 / long_edge as f64;
+        let scale = HISTORY_THUMB_MAX_EDGE as f64 / long_edge as f64;
         let tw = (w as f64 * scale).round().max(1.0) as u32;
         let th = (h as f64 * scale).round().max(1.0) as u32;
         let small = image::imageops::thumbnail(&view, tw, th);
@@ -395,6 +399,10 @@ pub fn structured_warm() -> bool {
 
 pub fn mark_structured_warm() {
     RumiBackend::global().mark_structured_warm();
+}
+
+pub fn clear_structured_warm() {
+    RumiBackend::global().clear_structured_warm();
 }
 
 /// 引擎分发 + 忽略区域，返回**原始行 + 管线类别**（不做排版后处理）。
@@ -603,12 +611,11 @@ pub fn spawn_capture(bus: UiBus, kind: Kind) {
                 return;
             }
         };
-        if let Kind::Region = kind {
-            if region_wants_builtin(cap) {
+        if let Kind::Region = kind
+            && region_wants_builtin(cap) {
                 bus.send(AppMsg::BeginBuiltinPicker);
                 return;
             }
-        }
         // 原生区域 / 全屏截图前按开关收起主窗口（避免挡住目标区域或把自身截进去）
         if matches!(kind, Kind::Region | Kind::Full) && crate::settings::get().hide_on_capture {
             bus.send(AppMsg::BeginNativeCaptureHidden);
@@ -773,7 +780,7 @@ pub fn spawn_recognize(bus: UiBus, frame: Frame, label: String, opts: OcrOpts) {
     });
 }
 
-pub fn spawn_load_history_full(bus: UiBus, at: u64, path: PathBuf) {
+pub fn spawn_load_history_full(bus: UiBus, at: u64, path: PathBuf, silent: bool) {
     bus.spawn(move |bus| {
         // 若用户立刻点击刚完成识别的历史条目，等待异步原子写入就绪（最多 ~1.5s）。
         for _ in 0..30 {
@@ -786,7 +793,7 @@ pub fn spawn_load_history_full(bus: UiBus, at: u64, path: PathBuf) {
             .ok()
             .and_then(|bytes| image::load_from_memory(&bytes).ok())
             .map(|img| Frame::from_rgba_image(img.into_rgba8()));
-        bus.send(AppMsg::HistoryFullLoaded { at, frame });
+        bus.send(AppMsg::HistoryFullLoaded { at, frame, silent });
     });
 }
 
@@ -801,12 +808,12 @@ pub fn spawn_crop_to_clipboard(
     bus.spawn(move |bus| {
         let res = (|| {
             let img = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
-                .ok_or_else(|| "图像缓冲异常".to_string())?;
+                .ok_or_else(|| i18n::tt(i18n::k::ERR_CROP_BUF).to_string())?;
             let (iw, ih) = img.dimensions();
             let (x, y) = (ix0.min(iw), iy0.min(ih));
             let (x1, y1) = (ix1.clamp(x, iw), iy1.clamp(y, ih));
             if x1 <= x || y1 <= y {
-                return Err("选区为空".into());
+                return Err(i18n::tt(i18n::k::ERR_CROP_EMPTY).to_string());
             }
             let crop = image::imageops::crop_imm(&img, x, y, x1 - x, y1 - y).to_image();
             let (cw, ch) = crop.dimensions();
