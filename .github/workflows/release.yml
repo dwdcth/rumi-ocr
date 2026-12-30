@@ -55,12 +55,21 @@ on:
         required: false
         default: ''
       targets:
-        description: "平台选择：all=全部 6 平台；或 JSON 数组只跑指定平台（5 主流用 target 名，龙芯用 loongarch64）。例：['x86_64-unknown-linux-gnu','loongarch64']"
+        description: "平台选择：all=全部 6 平台；或 JSON 数组只跑指定平台（5 主流用 target 名，龙芯用 loongarch64；传 [] 可仅执行云端汇总发布）。例：['x86_64-unknown-linux-gnu','loongarch64']"
         required: false
         default: 'all'
+      publish-tag:
+        description: '手动发布到的 Release tag（如 v0.3.0；留空时仅 tag push 触发发布）'
+        required: false
+        default: ''
+      collect-runs:
+        description: '云端汇总的历史 run ID（逗号分隔，在 runner 内直拉产物合并到 dist/）'
+        required: false
+        default: ''
 
 permissions:
   contents: write
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -98,6 +107,7 @@ jobs:
   build:
     name: build (${{ matrix.target }})
     needs: setup
+    if: needs.setup.outputs.matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -154,7 +164,7 @@ jobs:
       # onednn-src 未升时接近 100%）。Windows 不上：MSBuild 生成器 + /Zi
       # PCH 等坑，且其 13.5min 可接受。
       - uses: hendrikmuhs/ccache-action@v1
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         with:
           key: ccache-${{ matrix.target }}
           max-size: 1G
@@ -197,16 +207,18 @@ jobs:
 
       # AppleClang 不带 OpenMP（CTranslate2 OPENMP_RUNTIME=COMP 需要），
       # 装 brew libomp 并用 OpenMP_ROOT 让 CMake 的 FindOpenMP 命中。
-      - name: Install libomp + ninja (macos only)
+      - name: Install libomp (macos only)
         if: runner.os == 'macOS'
         # link --force：libomp 是 keg-only，force 后 omp.h/libomp.dylib 进
         # /opt/homebrew/{include,lib}（FindOpenMP 默认搜索路径）。不能只靠
         # OpenMP_ROOT——CTranslate2 的 cmake_minimum_required(3.5) 使
         # CMP0074 未启用，CMake 会显式忽略 <PackageName>_ROOT 环境变量。
+        # release 走 ct2-prebuilt，无需 ninja/ccache（避免 macos-15-intel 源码编译 ccache/python@3.15 冲突）。
         run: |
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-          brew install libomp ninja
-          brew link --force libomp
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_INSTALL_UPGRADE=1
+          brew list --versions libomp >/dev/null 2>&1 || brew install libomp
+          brew link --force --overwrite libomp || true
+          test -f "$(brew --prefix libomp)/lib/libomp.dylib"
 
       # ---- C++ 预编译依赖（deps release）→ CT2RS_PREBUILT_DIR 直链 ----
       # CT2+oneDNN(+cpu_features) 归档由 prebuilt-deps workflow 产出（仅
@@ -232,7 +244,7 @@ jobs:
           # Ninja 仅 Unix（Windows 的 MSBuild 生成器保持默认）。条件 export：
           # env 里条件表达式在 Windows 会产出空串变量，cmake-rs 转成 -G ""
           # 直接 'Could not create named generator'。
-          if [ "${{ runner.os }}" != "Windows" ]; then export CMAKE_GENERATOR=Ninja; fi
+          if [ "${{ runner.os }}" = "Linux" ]; then export CMAKE_GENERATOR=Ninja; fi
           export CT2RS_PREBUILT_DIR=$PWD/ct2-prebuilt
           # ct2-prebuilt：链预编译归档（translate 的 feature；no-default 关掉
           # 源码编译的 ct2-dnnl——两者不能同开，onednn-src 会击穿跳过）
@@ -263,8 +275,8 @@ jobs:
           #   运行也优先用包内 lib/。GHA 表达式单引号字符串不做 $ 展开，写单 $）
           # - macOS：留空（沿用 config.toml；其 linux 段本就不适用）
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-Ctarget-feature=+crt-static -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF' || (runner.os == 'Linux' && '-Clink-arg=-Wl,--exclude-libs,ALL -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--gc-sections -Clink-arg=-Wl,--disable-new-dtags -Clink-arg=-Wl,-rpath,$ORIGIN/lib' || '-Clink-arg=-Wl,-dead_strip') }}
-          CMAKE_C_COMPILER_LAUNCHER: ${{ runner.os != 'Windows' && 'ccache' || '' }}
-          CMAKE_CXX_COMPILER_LAUNCHER: ${{ runner.os != 'Windows' && 'ccache' || '' }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ runner.os == 'Linux' && 'ccache' || '' }}
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ runner.os == 'Linux' && 'ccache' || '' }}
           CCACHE_BASEDIR: ${{ github.workspace }}
           CCACHE_NOHASHDIR: 'true'
           CCACHE_COMPILERCHECK: content
@@ -289,6 +301,8 @@ jobs:
           set -euxo pipefail
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             label="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${{ github.event.inputs.publish-tag }}" ]; then
+            label="${{ github.event.inputs.publish-tag }}"
           else
             label="$(echo "$GITHUB_SHA" | cut -c1-7)"
             suffix="${{ inputs.version-suffix }}"
@@ -429,6 +443,8 @@ jobs:
           set -euxo pipefail
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             label="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${{ github.event.inputs.publish-tag }}" ]; then
+            label="${{ github.event.inputs.publish-tag }}"
           else
             label="$(echo "$GITHUB_SHA" | cut -c1-7)"
             suffix="${{ inputs.version-suffix }}"
@@ -542,22 +558,129 @@ jobs:
 
 
   release:
-    needs: [build, build-loong64]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [setup, build, build-loong64]
+    if: >-
+      always() &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish-tag != '') &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     steps:
+      - name: Determine release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          else
+            tag="${{ github.event.inputs.publish-tag }}"
+          fi
+          test -n "$tag"
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          mkdir -p dist
+
       - uses: actions/download-artifact@v4
+        if: needs.build.result == 'success' || needs.build-loong64.result == 'success'
         with:
           path: dist
           merge-multiple: true
 
-      - name: Checksums
+      - name: Collect artifacts from historical runs (cloud-to-cloud)
+        if: github.event.inputs.collect-runs != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COLLECT_RUNS: ${{ github.event.inputs.collect-runs }}
+          REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, subprocess, tempfile, zipfile
+
+          repo = os.environ["REPO"]
+          release_tag = os.environ["RELEASE_TAG"]
+          run_ids = [r.strip() for r in os.environ["COLLECT_RUNS"].split(",") if r.strip()]
+          dist = "dist"
+          os.makedirs(dist, exist_ok=True)
+          seen = set(os.listdir(dist))
+
+          def gh_json(endpoint):
+              out = subprocess.check_output(["gh", "api", endpoint], text=True)
+              return json.loads(out)
+
+          def repack_zip_with_tag(src_zip, dst_zip, old_label, new_label, target):
+              old_prefix = f"rumi-{old_label}-{target}/"
+              new_prefix = f"rumi-{new_label}-{target}/"
+              with zipfile.ZipFile(src_zip, "r") as zin, zipfile.ZipFile(dst_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zout:
+                  for info in zin.infolist():
+                      name = info.filename
+                      if name.startswith(old_prefix):
+                          name = new_prefix + name[len(old_prefix):]
+                      ni = zipfile.ZipInfo(name, date_time=info.date_time)
+                      ni.external_attr = info.external_attr
+                      ni.compress_type = zipfile.ZIP_DEFLATED
+                      zout.writestr(ni, zin.read(info.filename))
+
+          for rid in run_ids:
+              print(f"=== Scanning run {rid} ===")
+              data = gh_json(f"repos/{repo}/actions/runs/{rid}/artifacts?per_page=100")
+              for art in data.get("artifacts", []):
+                  if art.get("expired"):
+                      print(f"  skip expired: {art['name']}")
+                      continue
+                  aid = art["id"]
+                  aname = art["name"]
+                  print(f"  fetching artifact {aname} ({aid})...")
+                  with tempfile.TemporaryDirectory() as td:
+                      azip = os.path.join(td, "artifact.zip")
+                      with open(azip, "wb") as f:
+                          subprocess.check_call(["gh", "api", f"repos/{repo}/actions/artifacts/{aid}/zip"], stdout=f)
+                      ex_dir = os.path.join(td, "out")
+                      os.makedirs(ex_dir, exist_ok=True)
+                      with zipfile.ZipFile(azip, "r") as zf:
+                          zf.extractall(ex_dir)
+                      for fn in sorted(os.listdir(ex_dir)):
+                          src = os.path.join(ex_dir, fn)
+                          if not os.path.isfile(src):
+                              continue
+                          m = re.match(r"^rumi-(.+?)-((?:x86_64|aarch64|loongarch64)-[a-z0-9_-]+)\.zip$", fn)
+                          if m and m.group(1) != release_tag:
+                              old_label, target = m.group(1), m.group(2)
+                              dst_name = f"rumi-{release_tag}-{target}.zip"
+                              if dst_name in seen:
+                                  print(f"    keep newer {dst_name}")
+                                  continue
+                              repack_zip_with_tag(src, os.path.join(dist, dst_name), old_label, release_tag, target)
+                              seen.add(dst_name)
+                              print(f"    repacked {fn} -> {dst_name}")
+                          else:
+                              if fn in seen:
+                                  print(f"    keep newer {fn}")
+                                  continue
+                              os.replace(src, os.path.join(dist, fn))
+                              seen.add(fn)
+                              print(f"    added {fn}")
+          PY
+          ls -lh dist
+
+      - name: Checksums
+        shell: bash
+        run: |
+          set -euo pipefail
           cd dist
-          sha256sum ./*.tar.gz ./*.zip > SHA256SUMS.txt
-          ls -la
+          shopt -s nullglob
+          files=(./*.tar.gz ./*.zip ./*.dmg)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No release archives found in dist/" >&2
+            exit 1
+          fi
+          sha256sum "${files[@]#./}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          ls -lh
 
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: 如米识图（Rumi OCR）${{ env.RELEASE_TAG }}
           files: dist/*
           generate_release_notes: true
