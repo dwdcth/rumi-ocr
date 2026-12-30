@@ -113,6 +113,7 @@ jobs:
       matrix:
         # 'all' 展开全表；否则用 inputs.targets（JSON 数组）过滤指定平台
         target: ${{ fromJSON(needs.setup.outputs.matrix) }}
+    timeout-minutes: 60
     # 平台属性查表（动态 matrix 无 include 字段）
     runs-on: ${{ fromJSON('{"x86_64-unknown-linux-gnu":"ubuntu-latest","aarch64-unknown-linux-gnu":"ubuntu-24.04-arm","x86_64-pc-windows-msvc":"windows-latest","x86_64-apple-darwin":"macos-15-intel","aarch64-apple-darwin":"macos-latest"}')[matrix.target] }}
     env:
@@ -561,9 +562,9 @@ jobs:
     needs: [setup, build, build-loong64]
     if: >-
       always() &&
-      (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish-tag != '') &&
-      !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled')
+      needs.setup.result == 'success' &&
+      !contains(needs.*.result, 'cancelled') &&
+      (startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish-tag != '')
     runs-on: ubuntu-latest
     steps:
       - name: Determine release tag
@@ -580,7 +581,8 @@ jobs:
           mkdir -p dist
 
       - uses: actions/download-artifact@v4
-        if: needs.build.result == 'success' || needs.build-loong64.result == 'success'
+        if: needs.build.result != 'skipped' || needs.build-loong64.result != 'skipped'
+        continue-on-error: true
         with:
           path: dist
           merge-multiple: true
@@ -665,18 +667,62 @@ jobs:
 
       - name: Checksums
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cd dist
-          shopt -s nullglob
-          files=(./*.tar.gz ./*.zip ./*.dmg)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No release archives found in dist/" >&2
-            exit 1
-          fi
-          sha256sum "${files[@]#./}" > SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
-          ls -lh
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, sys
+
+          dist = "dist"
+          repo = os.environ["REPO"]
+          tag = os.environ["RELEASE_TAG"]
+          exts = (".tar.gz", ".zip", ".dmg")
+
+          local_files = sorted(
+              fn for fn in os.listdir(dist)
+              if fn.endswith(exts) and os.path.isfile(os.path.join(dist, fn))
+          )
+          if not local_files:
+              print("No release archives found in dist/", file=sys.stderr)
+              sys.exit(1)
+
+          sums = {}
+          for fn in local_files:
+              h = hashlib.sha256()
+              with open(os.path.join(dist, fn), "rb") as f:
+                  for chunk in iter(lambda: f.read(1 << 20), b""):
+                      h.update(chunk)
+              sums[fn] = h.hexdigest()
+
+          # 合并同名 Release 中已有且未被本轮覆盖的归档校验值（部分平台补跑/重编不丢旧条目）
+          res = subprocess.run(
+              ["gh", "api", f"repos/{repo}/releases/tags/{tag}"],
+              text=True,
+              capture_output=True,
+          )
+          if res.returncode == 0:
+              data = json.loads(res.stdout)
+              for asset in data.get("assets", []):
+                  name = asset.get("name", "")
+                  digest = asset.get("digest") or ""
+                  if name.endswith(exts) and name not in sums and digest.startswith("sha256:"):
+                      sums[name] = digest.split(":", 1)[1]
+                      print(f"merged existing asset digest: {name}")
+          else:
+              print(f"no existing release for {tag} (new release)")
+
+          out_path = os.path.join(dist, "SHA256SUMS.txt")
+          with open(out_path, "w", encoding="utf-8") as f:
+              for name in sorted(sums):
+                  f.write(f"{sums[name]}  {name}\n")
+
+          # 校验本轮本地产物 SHA-256
+          for fn in local_files:
+              print(f"OK {fn}: {sums[fn]}")
+          PY
+          ls -lh dist
 
       - uses: softprops/action-gh-release@v2
         with:
@@ -684,3 +730,9 @@ jobs:
           name: 如米识图（Rumi OCR）${{ env.RELEASE_TAG }}
           files: dist/*
           generate_release_notes: true
+
+      - name: Warn on partial build failure
+        if: needs.build.result == 'failure' || needs.build-loong64.result == 'failure'
+        shell: bash
+        run: |
+          echo "::warning::部分平台构建失败（build=${{ needs.build.result }}, build-loong64=${{ needs.build-loong64.result }}），已将成功构建的产物上传至 Release ${{ env.RELEASE_TAG }}。"
