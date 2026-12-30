@@ -74,19 +74,23 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   ORT_VERSION: "1.22.1"
+  MACOSX_SDK_VER: "14.5"
+  ZIG_VER: "0.17.0"
+  ZIGBUILD_VER: "0.25.1"
   # [profile.release]（opt-level="s", lto="thin", codegen-units=8, strip="symbols"）
   # 已统一收敛至工作区 Cargo.toml，CI 与本地构建保持一致。
 
 
 jobs:
-  # targets 预处理：把 inputs.targets 解析为 5 主流平台的 matrix 数组
-  # （剔除 loongarch64 别名——它只是 build-loong64 的开关，进 matrix 会
-  # 因查表为空毒死整个 build job）。单行 python 过滤（块标量内不能出
-  # 现零缩进行）。
+  # targets 预处理：将 inputs.targets 拆分为：
+  # - matrix: Linux x64/arm64 + Windows x64（原生 runner）
+  # - macos_matrix: macOS arm64/x64（ubuntu-latest + cargo-zigbuild 交叉编译，免 Homebrew 与 10x 计费）
+  # （loongarch64 仅作 build-loong64 开关，不进 matrix）
   setup:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.filter.outputs.matrix }}
+      macos_matrix: ${{ steps.filter.outputs.macos_matrix }}
     steps:
       - id: filter
         shell: bash
@@ -96,13 +100,17 @@ jobs:
         run: |
           set -euo pipefail
           raw="$RAW"
-          full='["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","x86_64-pc-windows-msvc","x86_64-apple-darwin","aarch64-apple-darwin"]'
+          full_native='["x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","x86_64-pc-windows-msvc"]'
+          full_macos='["aarch64-apple-darwin","x86_64-apple-darwin"]'
           if [ -z "$raw" ] || [ "$raw" = "all" ]; then
-            echo "matrix=$full" >> "$GITHUB_OUTPUT"
+            echo "matrix=$full_native" >> "$GITHUB_OUTPUT"
+            echo "macos_matrix=$full_macos" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          matrix=$(printf '%s' "$raw" | python3 -c 'import json,sys; known={"x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","x86_64-pc-windows-msvc","x86_64-apple-darwin","aarch64-apple-darwin"}; print(json.dumps([t for t in json.load(sys.stdin) if t in known]))')
+          matrix=$(printf '%s' "$raw" | python3 -c 'import json,sys; known={"x86_64-unknown-linux-gnu","aarch64-unknown-linux-gnu","x86_64-pc-windows-msvc"}; print(json.dumps([t for t in json.load(sys.stdin) if t in known]))')
+          macos_matrix=$(printf '%s' "$raw" | python3 -c 'import json,sys; known={"aarch64-apple-darwin","x86_64-apple-darwin"}; print(json.dumps([t for t in json.load(sys.stdin) if t in known]))')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "macos_matrix=$macos_matrix" >> "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.target }})
@@ -115,9 +123,9 @@ jobs:
         target: ${{ fromJSON(needs.setup.outputs.matrix) }}
     timeout-minutes: 60
     # 平台属性查表（动态 matrix 无 include 字段）
-    runs-on: ${{ fromJSON('{"x86_64-unknown-linux-gnu":"ubuntu-latest","aarch64-unknown-linux-gnu":"ubuntu-24.04-arm","x86_64-pc-windows-msvc":"windows-latest","x86_64-apple-darwin":"macos-15-intel","aarch64-apple-darwin":"macos-latest"}')[matrix.target] }}
+    runs-on: ${{ fromJSON('{"x86_64-unknown-linux-gnu":"ubuntu-latest","aarch64-unknown-linux-gnu":"ubuntu-24.04-arm","x86_64-pc-windows-msvc":"windows-latest"}')[matrix.target] }}
     env:
-      ORT_RID: ${{ fromJSON('{"x86_64-unknown-linux-gnu":"linux-x64","aarch64-unknown-linux-gnu":"linux-arm64","x86_64-pc-windows-msvc":"win-x64","x86_64-apple-darwin":"osx-x64","aarch64-apple-darwin":"osx-arm64"}')[matrix.target] }}
+      ORT_RID: ${{ fromJSON('{"x86_64-unknown-linux-gnu":"linux-x64","aarch64-unknown-linux-gnu":"linux-arm64","x86_64-pc-windows-msvc":"win-x64"}')[matrix.target] }}
     continue-on-error: ${{ matrix.experimental == true }}
     steps:
       - uses: actions/checkout@v4
@@ -187,9 +195,6 @@ jobs:
               # SONAME=libonnxruntime.so.1：运行期 loader 按此名解析
               sudo ln -sf libonnxruntime.so /opt/onnxruntime/lib/libonnxruntime.so.1
               ;;
-            osx-*)
-              sudo cp "runtimes/$ORT_RID/native/libonnxruntime.dylib" /opt/onnxruntime/lib/
-              ;;
           esac
 
       # Windows：同一 nuget 主包，tar (bsdtar) 按 RID 选择性解压（仅需 onnxruntime.dll）
@@ -205,21 +210,6 @@ jobs:
           tar -xf C:\ort.zip -C C:\ort-raw "runtimes/$rid/native"
           New-Item -ItemType Directory -Force C:\onnxruntime | Out-Null
           Copy-Item "C:\ort-raw\runtimes\$rid\native\onnxruntime.dll" C:\onnxruntime\
-
-      # AppleClang 不带 OpenMP（CTranslate2 OPENMP_RUNTIME=COMP 需要），
-      # 装 brew libomp 并用 OpenMP_ROOT 让 CMake 的 FindOpenMP 命中。
-      - name: Install libomp (macos only)
-        if: runner.os == 'macOS'
-        # link --force：libomp 是 keg-only，force 后 omp.h/libomp.dylib 进
-        # /opt/homebrew/{include,lib}（FindOpenMP 默认搜索路径）。不能只靠
-        # OpenMP_ROOT——CTranslate2 的 cmake_minimum_required(3.5) 使
-        # CMP0074 未启用，CMake 会显式忽略 <PackageName>_ROOT 环境变量。
-        # release 走 ct2-prebuilt，无需 ninja/ccache（避免 macos-15-intel 源码编译 ccache/python@3.15 冲突）。
-        run: |
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_INSTALL_UPGRADE=1
-          brew list --versions libomp >/dev/null 2>&1 || brew install libomp
-          brew link --force --overwrite libomp || true
-          test -f "$(brew --prefix libomp)/lib/libomp.dylib"
 
       # ---- C++ 预编译依赖（deps release）→ CT2RS_PREBUILT_DIR 直链 ----
       # CT2+oneDNN(+cpu_features) 归档由 prebuilt-deps workflow 产出（仅
@@ -253,29 +243,15 @@ jobs:
             --no-default-features --features rumi-translate/ct2-prebuilt,rumi-ui/ct2-prebuilt,rumi-server/ct2-prebuilt
         env:
           CXXFLAGS: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && '-march=x86-64' || '' }}
-          OpenMP_ROOT: ${{ runner.os == 'macOS' && (runner.arch == 'ARM64' && '/opt/homebrew/opt/libomp' || '/usr/local/opt/libomp') || '' }}
-          # oneDNN 的 OpenMP.cmake 只 append flags 不加 FindOpenMP 的
-          # include 目录（上游对 AppleClang+brew libomp 的兼容缺口），
-          # omp.h 找不到——CPATH 让 clang 直接搜到。
-          CPATH: ${{ runner.os == 'macOS' && (runner.arch == 'ARM64' && '/opt/homebrew/opt/libomp/include' || '/usr/local/opt/libomp/include') || '' }}
-          # LIBRARY_PATH：clang 的 -L 补充（同 CPATH 之于 -I）。ct2rs 对
-          # macOS 链 -lomp（brew libomp），但 /opt/homebrew/lib 不在 rustc
-          # 传给链接器的默认搜索路径，缺此变量则 ld: library 'omp' not found。
-          LIBRARY_PATH: ${{ runner.os == 'macOS' && (runner.arch == 'ARM64' && '/opt/homebrew/lib' || '/usr/local/lib') || '' }}
           # Windows：ct2rs 给 CTranslate2 传 static_crt(true)（/MT），Rust 侧
           # 必须同样 crt-static，否则 LNK2038 MT/MD 不匹配（静态 CRT 也免去
           # 用户装 VC++ redist）。onnxruntime.dll 是 /MD 自带 CRT，C API 纯 C
           # 跨边界不传 CRT 对象，混合合法。
-          # RUSTFLAGS（按平台三态；env 会覆盖 .cargo/config.toml 的
+          # RUSTFLAGS（Linux / Windows；env 会覆盖 .cargo/config.toml 的
           # rustflags，故 Linux 的 exclude-libs 一并显式携带，等价替换）：
           # - Windows：crt-static（ct2rs 强制 /MT）
-          # - Linux：exclude-libs + lld 链接（GNU ld 单线程，ThinLTO +
-          #   大 C++ 静态库的链接期数十秒→数秒）+ DT_RPATH=$ORIGIN/lib
-          #   （--disable-new-dtags：DT_RUNPATH 排在 ld.so.cache 之后，会被
-          #   系统里别的版本的 libonnxruntime.so.1 抢先；RPATH 才能让直接
-          #   运行也优先用包内 lib/。GHA 表达式单引号字符串不做 $ 展开，写单 $）
-          # - macOS：留空（沿用 config.toml；其 linux 段本就不适用）
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-Ctarget-feature=+crt-static -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF' || (runner.os == 'Linux' && '-Clink-arg=-Wl,--exclude-libs,ALL -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--gc-sections -Clink-arg=-Wl,--disable-new-dtags -Clink-arg=-Wl,-rpath,$ORIGIN/lib' || '-Clink-arg=-Wl,-dead_strip') }}
+          # - Linux：exclude-libs + lld 链接 + DT_RPATH=$ORIGIN/lib
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-Ctarget-feature=+crt-static -Clink-arg=/OPT:REF -Clink-arg=/OPT:ICF' || '-Clink-arg=-Wl,--exclude-libs,ALL -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--gc-sections -Clink-arg=-Wl,--disable-new-dtags -Clink-arg=-Wl,-rpath,$ORIGIN/lib' }}
           CMAKE_C_COMPILER_LAUNCHER: ${{ runner.os == 'Linux' && 'ccache' || '' }}
           CMAKE_CXX_COMPILER_LAUNCHER: ${{ runner.os == 'Linux' && 'ccache' || '' }}
           CCACHE_BASEDIR: ${{ github.workspace }}
@@ -324,64 +300,20 @@ jobs:
             cp "target/${target}/release/$b" "$stage/"
           done
           cp README.md "$stage/" 2>/dev/null || true
-          # ort 动态库落位（平台各自的链接器语义，见文件头注释）
-          case "$ORT_RID" in
-            linux-*)
-              # 实体 .so + SONAME 符号链接 .so.1（cp -P 保留链接，tar 同样保留）
-              cp -P /opt/onnxruntime/lib/libonnxruntime.so /opt/onnxruntime/lib/libonnxruntime.so.1 "$stage/lib/"
-              ;;
-            osx-*)
-              cp /opt/onnxruntime/lib/libonnxruntime.dylib \
-                "$stage/lib/libonnxruntime.${ORT_VERSION}.dylib"
-              ln -sf "libonnxruntime.${ORT_VERSION}.dylib" "$stage/lib/libonnxruntime.dylib"
-              # libomp：CTranslate2 的 OpenMP 运行时（brew libomp），未装 Homebrew
-              # 的 macOS 用户会因硬编码 /opt/homebrew 或 /usr/local 路径启动失败，随包携带。
-              omp_prefix="$(brew --prefix libomp)"
-              cp -L "${omp_prefix}/lib/libomp.dylib" "$stage/lib/libomp.dylib"
-              chmod 755 "$stage/lib/libomp.dylib"
-              install_name_tool -id @rpath/libomp.dylib "$stage/lib/libomp.dylib"
-              ;;
-          esac
-          # macOS：给每个 bin 加 LC_RPATH=@executable_path/lib，并把 libomp 引用
-          # 改写为 @rpath/libomp.dylib；改动二进制后全部 ad-hoc 重签（arm64 无签名
-          # 直接拒绝加载），最后断言无残留 /opt/homebrew 或 /usr/local 依赖。
-          if [[ "$ORT_RID" == osx-* ]]; then
-            for b in rumi-ui rumi-server rumi-capture rumi-translate-cli; do
-              install_name_tool -add_rpath @executable_path/lib "$stage/$b"
-              while IFS= read -r omp_ref; do
-                [ -n "$omp_ref" ] && install_name_tool -change "$omp_ref" @rpath/libomp.dylib "$stage/$b"
-              done < <(otool -L "$stage/$b" | awk '/libomp\.dylib/ {print $1}')
-              codesign --force --sign - "$stage/$b"
-            done
-            codesign --force --sign - "$stage/lib/libonnxruntime.${ORT_VERSION}.dylib"
-            codesign --force --sign - "$stage/lib/libomp.dylib"
-            # macOS 分发包自检：不允许任何外部 Homebrew/usr-local 绝对路径依赖
-            for f in "$stage"/rumi-* "$stage"/lib/*.dylib; do
-              echo "=== otool -L $(basename "$f") ==="
-              otool -L "$f"
-              if otool -L "$f" | grep -E '/opt/homebrew|/usr/local'; then
-                echo "✗ 发现未随包的 Homebrew/local 绝对路径依赖: $f" >&2
-                exit 1
-              fi
-            done
-          fi
-          # run-*.sh：Linux 设 LD_LIBRARY_PATH（SONAME 解析，尾部追加式防
-          # 空段引入 CWD 搜索）；macOS 已有 rpath，wrapper 只为统一入口
+          # ort 动态库落位（Linux：实体 .so + SONAME 符号链接 .so.1；cp -P 保留链接）
+          cp -P /opt/onnxruntime/lib/libonnxruntime.so /opt/onnxruntime/lib/libonnxruntime.so.1 "$stage/lib/"
+          # run-*.sh：Linux 设 LD_LIBRARY_PATH（SONAME 解析，尾部追加式防空段引入 CWD 搜索）
           for b in rumi-ui rumi-server rumi-capture rumi-translate-cli; do
             {
               echo '#!/bin/sh'
               echo 'DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)'
-              if [[ "$ORT_RID" == linux-* ]]; then
-                echo 'export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
-              fi
+              echo 'export LD_LIBRARY_PATH="$DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
               echo "exec \"\$DIR/$b\" \"\$@\""
             } > "$stage/run-$b.sh"
             chmod +x "$stage/run-$b.sh"
           done
           # Linux 分发包自检（随包库 / 宿主允许清单 / RPATH / 加载器解析）
-          if [[ "$ORT_RID" == linux-* ]]; then
-            bash scripts/check-linux-package.sh "$stage"
-          fi
+          bash scripts/check-linux-package.sh "$stage"
           tar czf "rumi-${LABEL}-${target}.tar.gz" "$stage"
 
       # ---- 打包（windows：zip，exe + README + onnxruntime.dll 同目录）----
@@ -406,6 +338,174 @@ jobs:
           path: |
             rumi-${{ env.LABEL }}-${{ matrix.target }}.tar.gz
             rumi-${{ env.LABEL }}-${{ matrix.target }}.zip
+          if-no-files-found: error
+
+  # macOS 双架构（aarch64 / x86_64）：ubuntu-latest + cargo-zigbuild + MacOSX14.5.sdk
+  # + deps release 预编译 CT2/libomp 交叉编译，彻底避免 macos-15-intel 源码编 Homebrew
+  # libomp 的 32+ 分钟耗时与 macOS runner 10× 计费。
+  build-macos:
+    name: build (${{ matrix.target }})
+    needs: setup
+    if: needs.setup.outputs.macos_matrix != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.setup.outputs.macos_matrix) }}
+    env:
+      MACOS_ARCH: ${{ matrix.target == 'aarch64-apple-darwin' && 'arm64' || 'x86_64' }}
+      ORT_RID: ${{ matrix.target == 'aarch64-apple-darwin' && 'osx-arm64' || 'osx-x64' }}
+      MACOS_SDK_DIR: ${{ runner.temp }}/macos-sdk
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install bindgen host deps (libclang)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VER }}
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild@${{ env.ZIGBUILD_VER }}
+
+      - name: Cache MacOSX SDK
+        id: macos-sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.MACOS_SDK_DIR }}/MacOSX${{ env.MACOSX_SDK_VER }}.sdk
+          key: macos-sdk-${{ env.MACOSX_SDK_VER }}
+
+      - name: Download & verify MacOSX SDK on cache miss
+        if: steps.macos-sdk-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          mkdir -p "${MACOS_SDK_DIR}"
+          tmp_dl="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dl"' EXIT
+          gh release download "${MACOSX_SDK_VER}" --repo joseluisq/macosx-sdks -D "$tmp_dl" --clobber
+          (cd "$tmp_dl" && grep "MacOSX${MACOSX_SDK_VER}.sdk.tar.xz" sha256sum.txt | sha256sum -c -)
+          tar -xf "$tmp_dl/MacOSX${MACOSX_SDK_VER}.sdk.tar.xz" -C "${MACOS_SDK_DIR}"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-zig-${{ matrix.target }}
+          env-vars: ORT_VERSION
+          cache-on-failure: true
+
+      - name: Cache Zig & cargo-zigbuild
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            ~/.cache/cargo-zigbuild
+          key: zig-cache-${{ env.ZIG_VER }}-zb-${{ env.ZIGBUILD_VER }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            zig-cache-${{ env.ZIG_VER }}-zb-${{ env.ZIGBUILD_VER }}-${{ matrix.target }}-
+
+      - name: Download prebuilt deps (ORT + CT2 + libomp)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          tmp_ort="$(mktemp -d)"
+          trap 'rm -rf "$tmp_ort"' EXIT
+          curl -fsSL --retry 3 --retry-delay 5 -o "$tmp_ort/ort.nupkg" \
+            "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime/${ORT_VERSION}"
+          unzip -q "$tmp_ort/ort.nupkg" "runtimes/${ORT_RID}/native/*" -d "$tmp_ort"
+          mkdir -p ort-prebuilt ct2-prebuilt omp-prebuilt
+          cp "$tmp_ort/runtimes/${ORT_RID}/native/libonnxruntime.dylib" ort-prebuilt/libonnxruntime.dylib
+
+          curl -fsSL --retry 3 --retry-delay 5 -o "$tmp_ort/ct2.tgz" \
+            "https://github.com/dwdcth/rumi-ocr/releases/download/deps/ct2-prebuilt-${{ matrix.target }}.tar.gz"
+          tar -xzf "$tmp_ort/ct2.tgz" --strip-components=1 -C ct2-prebuilt
+
+          curl -fsSL --retry 3 --retry-delay 5 -o "$tmp_ort/omp.tgz" \
+            "https://github.com/dwdcth/rumi-ocr/releases/download/deps/macos-libomp-${{ matrix.target }}.tar.gz"
+          tar -xzf "$tmp_ort/omp.tgz" -C omp-prebuilt
+          chmod 755 omp-prebuilt/libomp.dylib
+
+          ls -lh ort-prebuilt/ ct2-prebuilt/ omp-prebuilt/
+          test -f ct2-prebuilt/libctranslate2.a
+          test -f omp-prebuilt/libomp.dylib
+          test -f ort-prebuilt/libonnxruntime.dylib
+
+      - name: Cross-compile workspace (cargo-zigbuild)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          target="${{ matrix.target }}"
+          sdk="${MACOS_SDK_DIR}/MacOSX${MACOSX_SDK_VER}.sdk"
+          omp_dir="$PWD/omp-prebuilt"
+          rf_var="CARGO_TARGET_$(echo "$target" | tr '[:lower:]-' '[:upper:]_')_RUSTFLAGS"
+          bg_under="BINDGEN_EXTRA_CLANG_ARGS_$(echo "$target" | tr '-' '_')"
+          bg_hyph="BINDGEN_EXTRA_CLANG_ARGS_${target}"
+          env \
+            SDKROOT="$sdk" \
+            COREAUDIO_SDK_PATH="$sdk" \
+            MACOSX_DEPLOYMENT_TARGET=11.0 \
+            CT2RS_PREBUILT_DIR="$PWD/ct2-prebuilt" \
+            "$bg_under=-include ${sdk}/usr/include/TargetConditionals.h" \
+            "$bg_hyph=-target ${target} -isysroot ${sdk} -iframework ${sdk}/System/Library/Frameworks -isystem ${sdk}/usr/include -include ${sdk}/usr/include/TargetConditionals.h" \
+            "$rf_var=-C link-arg=-F${sdk}/System/Library/Frameworks -C link-arg=-L${sdk}/usr/lib -C link-arg=-L${omp_dir} -C link-arg=-Wl,-rpath,@executable_path/lib -C link-arg=-Wl,-dead_strip -C link-arg=-Wl,-dead_strip_dylibs" \
+            cargo zigbuild --release --workspace --target "$target" \
+              --no-default-features --features rumi-translate/ct2-prebuilt,rumi-ui/ct2-prebuilt,rumi-server/ct2-prebuilt
+
+      - name: Determine release label
+        shell: bash
+        run: |
+          set -euxo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            label="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${{ github.event.inputs.publish-tag }}" ]; then
+            label="${{ github.event.inputs.publish-tag }}"
+          else
+            label="$(echo "$GITHUB_SHA" | cut -c1-7)"
+            suffix="${{ inputs.version-suffix }}"
+            if [ -n "$suffix" ]; then label="$label-$suffix"; fi
+          fi
+          echo "LABEL=$label" >> "$GITHUB_ENV"
+
+      - name: Package & audit (macos)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          target="${{ matrix.target }}"
+          stage="rumi-${LABEL}-${target}"
+          rm -rf "$stage" && mkdir -p "$stage/lib"
+          cp ort-prebuilt/libonnxruntime.dylib "$stage/lib/libonnxruntime.${ORT_VERSION}.dylib"
+          chmod 755 "$stage/lib/libonnxruntime.${ORT_VERSION}.dylib"
+          ln -sf "libonnxruntime.${ORT_VERSION}.dylib" "$stage/lib/libonnxruntime.dylib"
+          cp omp-prebuilt/libomp.dylib "$stage/lib/libomp.dylib"
+          chmod 755 "$stage/lib/libomp.dylib"
+          python3 scripts/audit_binary.py macos "$stage/lib/libomp.dylib" --arch "$MACOS_ARCH"
+          for b in rumi-ui rumi-server rumi-capture rumi-translate-cli; do
+            cp "target/${target}/release/$b" "$stage/$b"
+            python3 scripts/audit_binary.py macos "$stage/$b" --arch "$MACOS_ARCH"
+            {
+              echo '#!/bin/sh'
+              echo 'DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)'
+              echo "exec \"\$DIR/$b\" \"\$@\""
+            } > "$stage/run-$b.sh"
+            chmod +x "$stage/run-$b.sh"
+          done
+          cp README.md "$stage/" 2>/dev/null || true
+          tar czf "rumi-${LABEL}-${target}.tar.gz" "$stage"
+          ls -lh "rumi-${LABEL}-${target}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rumi-${{ env.LABEL }}-${{ matrix.target }}
+          path: rumi-${{ env.LABEL }}-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
   # 龙芯（loongarch64，新世界）：x86_64 宿主原生 rustc + clang/lld 交叉编译
@@ -559,7 +659,7 @@ jobs:
 
 
   release:
-    needs: [setup, build, build-loong64]
+    needs: [setup, build, build-macos, build-loong64]
     if: >-
       always() &&
       needs.setup.result == 'success' &&
@@ -581,7 +681,7 @@ jobs:
           mkdir -p dist
 
       - uses: actions/download-artifact@v4
-        if: needs.build.result != 'skipped' || needs.build-loong64.result != 'skipped'
+        if: needs.build.result != 'skipped' || needs.build-macos.result != 'skipped' || needs.build-loong64.result != 'skipped'
         continue-on-error: true
         with:
           path: dist
@@ -732,7 +832,7 @@ jobs:
           generate_release_notes: true
 
       - name: Warn on partial build failure
-        if: needs.build.result == 'failure' || needs.build-loong64.result == 'failure'
+        if: needs.build.result == 'failure' || needs.build-macos.result == 'failure' || needs.build-loong64.result == 'failure'
         shell: bash
         run: |
-          echo "::warning::部分平台构建失败（build=${{ needs.build.result }}, build-loong64=${{ needs.build-loong64.result }}），已将成功构建的产物上传至 Release ${{ env.RELEASE_TAG }}。"
+          echo "::warning::部分平台构建失败（build=${{ needs.build.result }}, build-macos=${{ needs.build-macos.result }}, build-loong64=${{ needs.build-loong64.result }}），已将成功构建的产物上传至 Release ${{ env.RELEASE_TAG }}。"
