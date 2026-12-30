@@ -10,8 +10,8 @@
 #   1. x86_64-unknown-linux-gnu    ubuntu-latest
 #   2. aarch64-unknown-linux-gnu   ubuntu-24.04-arm（公共仓库免费的 arm runner）
 #   3. x86_64-pc-windows-msvc      windows-latest
-#   4. x86_64-apple-darwin         macos-15-intel
-#   5. aarch64-apple-darwin        macos-latest
+#   4. x86_64-apple-darwin         ubuntu-latest + cargo-zigbuild + MacOSX14.5.sdk
+#   5. aarch64-apple-darwin        ubuntu-latest + cargo-zigbuild + MacOSX14.5.sdk
 #   6. loongarch64-unknown-linux-gnu x86_64 宿主原生 rustc + clang/lld 交叉编译
 #                                  （从 ghcr.io/dwdcth/rumi-loong-build:v1 导出
 #                                  Debian trixie 新世界 sysroot，deps release 提供
@@ -32,10 +32,12 @@
 # - Linux：包内 lib/ 放 libonnxruntime.so (+ SONAME 符号链接 .so.1)；
 #   二进制链接期写入 DT_RPATH=$ORIGIN/lib（--disable-new-dtags），
 #   直接运行与 run-*.sh 均可优先命中包内库。
-# - macOS：包内 lib/ 随带 libonnxruntime.<ver>.dylib（+ libonnxruntime.dylib 软链）
-#   与 libomp.dylib（Homebrew OpenMP 运行时），并用 install_name_tool 给每个 bin
-#   加 LC_RPATH=@executable_path/lib、把 libomp 绝对路径改为 @rpath/libomp.dylib，
-#   最后全部 ad-hoc 重签并校验无外部 /opt/homebrew 或 /usr/local 依赖。
+# - macOS：ubuntu-latest + cargo-zigbuild 交叉编译，打包为自包含 `Rumi OCR.app`
+#   （含 Info.plist、PkgInfo、AppIcon.icns、UTF-16 中文 InfoPlist.strings，以及
+#   `Contents/MacOS/lib/` 下的实体 `libonnxruntime.<ver>.dylib` + `.dylib` 软链与
+#   `libomp.dylib`），并在压缩包根目录并列保留 CLI 工具与独立 `lib/`；二进制链接期
+#   写入 `-Wl,-rpath,@executable_path/lib` 与 `@rpath/libomp.dylib`，再用
+#   `scripts/audit_binary.py macos` 校验架构、签名与允许的 dylib 依赖。
 
 name: release
 
@@ -482,14 +484,156 @@ jobs:
           target="${{ matrix.target }}"
           stage="rumi-${LABEL}-${target}"
           rm -rf "$stage" && mkdir -p "$stage/lib"
+
+          STAGE="$stage" LABEL="$LABEL" TARGET="$target" ORT_VERSION="$ORT_VERSION" python3 - <<'PY'
+          import os
+          import plistlib
+          import shutil
+          from xml.sax.saxutils import escape
+
+          stage = os.environ["STAGE"]
+          label = os.environ["LABEL"]
+          target = os.environ["TARGET"]
+          ort_ver = os.environ["ORT_VERSION"]
+          ver = label.lstrip("v") or label
+          ver_xml = escape(ver)
+
+          app_dir = os.path.join(stage, "Rumi OCR.app")
+          contents = os.path.join(app_dir, "Contents")
+          macos_dir = os.path.join(contents, "MacOS")
+          app_lib = os.path.join(macos_dir, "lib")
+          res_dir = os.path.join(contents, "Resources")
+          os.makedirs(app_lib, exist_ok=True)
+          os.makedirs(res_dir, exist_ok=True)
+
+          info_plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+          \t<key>CFBundleDevelopmentRegion</key>
+          \t<string>zh_CN</string>
+          \t<key>CFBundleLocalizations</key>
+          \t<array>
+          \t\t<string>zh_CN</string>
+          \t\t<string>zh-Hans</string>
+          \t\t<string>en</string>
+          \t</array>
+          \t<key>LSHasLocalizedDisplayName</key>
+          \t<true/>
+          \t<key>CFBundleName</key>
+          \t<string>Rumi OCR</string>
+          \t<key>CFBundleDisplayName</key>
+          \t<string>Rumi OCR</string>
+          \t<key>CFBundleIdentifier</key>
+          \t<string>io.github.dwdcth.rumi-ocr</string>
+          \t<key>CFBundleVersion</key>
+          \t<string>{ver_xml}</string>
+          \t<key>CFBundleShortVersionString</key>
+          \t<string>{ver_xml}</string>
+          \t<key>CFBundleInfoDictionaryVersion</key>
+          \t<string>6.0</string>
+          \t<key>CFBundlePackageType</key>
+          \t<string>APPL</string>
+          \t<key>CFBundleSignature</key>
+          \t<string>????</string>
+          \t<key>CFBundleExecutable</key>
+          \t<string>rumi-ui</string>
+          \t<key>CFBundleIconFile</key>
+          \t<string>AppIcon</string>
+          \t<key>LSMinimumSystemVersion</key>
+          \t<string>11.0</string>
+          \t<key>LSApplicationCategoryType</key>
+          \t<string>public.app-category.productivity</string>
+          \t<key>NSHighResolutionCapable</key>
+          \t<true/>
+          \t<key>NSSupportsAutomaticGraphicsSwitching</key>
+          \t<true/>
+          \t<key>NSScreenCaptureUsageDescription</key>
+          \t<string>如米识图（Rumi OCR）需要屏幕录制权限以进行全屏、区域和窗口截图识别。</string>
+          </dict>
+          </plist>
+          """
+
+          zh_strings = '''"CFBundleDisplayName" = "如米识图";
+          "CFBundleName" = "如米识图";
+          "NSScreenCaptureUsageDescription" = "如米识图需要屏幕录制权限以进行全屏、区域和窗口截图识别。";
+          '''
+
+          en_strings = '''"CFBundleDisplayName" = "Rumi OCR";
+          "CFBundleName" = "Rumi OCR";
+          "NSScreenCaptureUsageDescription" = "Rumi OCR needs Screen Recording permission for full-screen, region, and window capture OCR.";
+          '''
+
+          info_path = os.path.join(contents, "Info.plist")
+          with open(info_path, "w", encoding="utf-8") as f:
+              f.write(info_plist)
+          pkginfo_path = os.path.join(contents, "PkgInfo")
+          with open(pkginfo_path, "wb") as f:
+              f.write(b"APPL????")
+          icns_dst = os.path.join(res_dir, "AppIcon.icns")
+          shutil.copy2("ui/assets/AppIcon.icns", icns_dst)
+
+          for lproj, content in (
+              ("zh-Hans.lproj", zh_strings),
+              ("zh_CN.lproj", zh_strings),
+              ("en.lproj", en_strings),
+          ):
+              lproj_dir = os.path.join(res_dir, lproj)
+              os.makedirs(lproj_dir, exist_ok=True)
+              with open(os.path.join(lproj_dir, "InfoPlist.strings"), "w", encoding="utf-16") as f:
+                  f.write(content)
+
+          ui_dst = os.path.join(macos_dir, "rumi-ui")
+          shutil.copy2(f"target/{target}/release/rumi-ui", ui_dst)
+          os.chmod(ui_dst, 0o755)
+
+          ort_name = f"libonnxruntime.{ort_ver}.dylib"
+          ort_app = os.path.join(app_lib, ort_name)
+          shutil.copy2("ort-prebuilt/libonnxruntime.dylib", ort_app)
+          os.chmod(ort_app, 0o755)
+          ort_link = os.path.join(app_lib, "libonnxruntime.dylib")
+          os.symlink(ort_name, ort_link)
+
+          omp_app = os.path.join(app_lib, "libomp.dylib")
+          shutil.copy2("omp-prebuilt/libomp.dylib", omp_app)
+          os.chmod(omp_app, 0o755)
+
+          # Self-check assembled .app bundle
+          with open(info_path, "rb") as f:
+              plist = plistlib.load(f)
+          assert plist["CFBundleIdentifier"] == "io.github.dwdcth.rumi-ocr", plist
+          assert plist["CFBundleExecutable"] == "rumi-ui", plist
+          assert plist["LSHasLocalizedDisplayName"] is True, plist
+          assert plist["CFBundleShortVersionString"] == ver, plist
+          with open(pkginfo_path, "rb") as f:
+              assert f.read() == b"APPL????"
+          with open(icns_dst, "rb") as f:
+              assert f.read(4) == b"icns"
+          for lproj, expected in (
+              ("zh-Hans.lproj", '"CFBundleDisplayName" = "如米识图";'),
+              ("zh_CN.lproj", '"CFBundleDisplayName" = "如米识图";'),
+              ("en.lproj", '"CFBundleDisplayName" = "Rumi OCR";'),
+          ):
+              p = os.path.join(res_dir, lproj, "InfoPlist.strings")
+              with open(p, "rb") as f:
+                  assert f.read(2) in (b"\xff\xfe", b"\xfe\xff"), f"missing UTF-16 BOM in {p}"
+              with open(p, "r", encoding="utf-16") as f:
+                  txt = f.read()
+              assert expected in txt, f"unexpected {p}: {txt!r}"
+          assert os.path.islink(ort_link) and os.readlink(ort_link) == ort_name
+          assert os.path.isfile(ort_link)
+          print(f"OK [app bundle]: {app_dir} (version={ver})")
+          PY
+
           cp ort-prebuilt/libonnxruntime.dylib "$stage/lib/libonnxruntime.${ORT_VERSION}.dylib"
           chmod 755 "$stage/lib/libonnxruntime.${ORT_VERSION}.dylib"
           ln -sf "libonnxruntime.${ORT_VERSION}.dylib" "$stage/lib/libonnxruntime.dylib"
           cp omp-prebuilt/libomp.dylib "$stage/lib/libomp.dylib"
           chmod 755 "$stage/lib/libomp.dylib"
-          python3 scripts/audit_binary.py macos "$stage/lib/libomp.dylib" --arch "$MACOS_ARCH"
-          for b in rumi-ui rumi-server rumi-capture rumi-translate-cli; do
+
+          for b in rumi-server rumi-capture rumi-translate-cli; do
             cp "target/${target}/release/$b" "$stage/$b"
+            chmod 755 "$stage/$b"
             python3 scripts/audit_binary.py macos "$stage/$b" --arch "$MACOS_ARCH"
             {
               echo '#!/bin/sh'
@@ -498,8 +642,33 @@ jobs:
             } > "$stage/run-$b.sh"
             chmod +x "$stage/run-$b.sh"
           done
+
+          cat > "$stage/run-rumi-ui.sh" <<'EOF'
+          #!/bin/sh
+          DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+          if [ -x "$DIR/Rumi OCR.app/Contents/MacOS/rumi-ui" ]; then
+            exec "$DIR/Rumi OCR.app/Contents/MacOS/rumi-ui" "$@"
+          fi
+          exec "/Applications/Rumi OCR.app/Contents/MacOS/rumi-ui" "$@"
+          EOF
+          chmod +x "$stage/run-rumi-ui.sh"
+
+          python3 scripts/audit_binary.py macos "$stage/Rumi OCR.app/Contents/MacOS/rumi-ui" --arch "$MACOS_ARCH"
+          python3 scripts/audit_binary.py macos "$stage/Rumi OCR.app/Contents/MacOS/lib/libomp.dylib" --arch "$MACOS_ARCH"
+          python3 scripts/audit_binary.py macos "$stage/lib/libomp.dylib" --arch "$MACOS_ARCH"
+
           cp README.md "$stage/" 2>/dev/null || true
           tar czf "rumi-${LABEL}-${target}.tar.gz" "$stage"
+          tar_list="$(tar -tzf "rumi-${LABEL}-${target}.tar.gz")"
+          for req in \
+            "${stage}/Rumi OCR.app/Contents/Info.plist" \
+            "${stage}/Rumi OCR.app/Contents/MacOS/rumi-ui" \
+            "${stage}/Rumi OCR.app/Contents/MacOS/lib/libomp.dylib" \
+            "${stage}/Rumi OCR.app/Contents/MacOS/lib/libonnxruntime.dylib" \
+            "${stage}/Rumi OCR.app/Contents/Resources/AppIcon.icns" \
+            "${stage}/Rumi OCR.app/Contents/Resources/zh-Hans.lproj/InfoPlist.strings"; do
+            printf '%s\n' "$tar_list" | grep -Fxq "$req"
+          done
           ls -lh "rumi-${LABEL}-${target}.tar.gz"
 
       - uses: actions/upload-artifact@v4
